@@ -1,0 +1,28 @@
+#@ load("@ytt:data", "data")
+
+#@ if data.values.route.enabled:
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: app00046878-openshift-tcpdump
+  namespace: #@ data.values.namespace
+  labels:
+    app.kubernetes.io/name: app00046878-openshift-tcpdump
+    app.kubernetes.io/part-of: app00046878-openshift-tcpdump
+    app.kubernetes.io/component: backend
+spec:
+  to:
+    kind: Service
+    name: app00046878-openshift-tcpdump
+    weight: 100
+  port:
+    targetPort: 8080
+  #@ if data.values.route.hostname:
+  host: #@ data.values.route.hostname
+  #@ end
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+#@ end
+
+

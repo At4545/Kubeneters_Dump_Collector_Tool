@@ -1,0 +1,45 @@
+#@ load("@ytt:data", "data")
+
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: #@ "app00046878-openshift-tcpdump-backend-" + data.values.namespace
+  labels:
+    app.kubernetes.io/name: app00046878-openshift-tcpdump
+    app.kubernetes.io/part-of: app00046878-openshift-tcpdump
+    app.kubernetes.io/component: backend
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "create", "delete", "patch"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create", "get"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: #@ "app00046878-openshift-tcpdump-backend-" + data.values.namespace
+  labels:
+    app.kubernetes.io/name: app00046878-openshift-tcpdump
+    app.kubernetes.io/part-of: app00046878-openshift-tcpdump
+    app.kubernetes.io/component: backend
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: #@ "app00046878-openshift-tcpdump-backend-" + data.values.namespace
+subjects:
+  - kind: ServiceAccount
+    name: #@ data.values.backend.service_account
+    namespace: #@ data.values.namespace
+
+

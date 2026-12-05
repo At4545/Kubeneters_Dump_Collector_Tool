@@ -1,0 +1,63 @@
+#@ load("@ytt:data", "data")
+
+#! =============================================================================
+#! test-capture-pod.yml — Manual test pod for validating capture functionality
+#!
+#! Usage:
+#!   1. Find your target pod's container ID:
+#!      oc get pod <pod-name> -o jsonpath='{.status.containerStatuses[0].containerID}' | sed 's|cri-o://||'
+#!
+#!   2. Find the node where the target pod is running:
+#!      oc get pod <pod-name> -o jsonpath='{.spec.nodeName}'
+#!
+#!   3. Render and apply:
+#!      ytt -f deploy/templates/test-capture-pod.yml -f deploy/values/values.yml \
+#!        | oc apply -f -
+#!
+#!   4. Check capture logs:
+#!      oc logs test-capture -n <namespace>
+#!
+#!   5. Verify pcap files:
+#!      oc exec test-capture -n <namespace> -- ls -la /capture/
+#!
+#!   6. Clean up:
+#!      oc delete pod test-capture -n <namespace>
+#! =============================================================================
+
+# apiVersion: v1
+# kind: Pod
+# metadata:
+#   name: test-capture
+#   namespace: #@ data.values.namespace
+#   labels:
+#     app: app00046878-openshift-tcpdump
+#     component: test-capture
+# spec:
+#   serviceAccountName: #@ data.values.capture.service_account
+#   hostPID: true
+#   #! Replace with the node where your target pod is running:
+#   #! oc get pod <pod-name> -o jsonpath='{.spec.nodeName}'
+#   nodeName: REPLACE_WITH_TARGET_NODE
+#   containers:
+#     - name: capture
+#       image: #@ data.values.capture.image
+#       securityContext:
+#         privileged: true
+#       env:
+#         - name: TARGET_CONTAINER_ID
+#           #! Replace with the full 64-char container ID (no cri-o:// prefix):
+#           #! oc get pod <pod-name> -o jsonpath='{.status.containerStatuses[0].containerID}' | sed 's|cri-o://||'
+#           value: "REPLACE_WITH_CONTAINER_ID"
+#         - name: CAPTURE_DURATION
+#           value: "30"
+#       volumeMounts:
+#         - name: capture-storage
+#           mountPath: /capture
+#   volumes:
+#     - name: capture-storage
+#       persistentVolumeClaim:
+#         claimName: tcpdump-captures
+#   restartPolicy: Never
+#   activeDeadlineSeconds: 120
+
+

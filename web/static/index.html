@@ -1,0 +1,1898 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ARO Dump Collection Portal</title>
+
+<!--
+  ARO Dump Collection Portal - single-file frontend
+  =================================================
+  Talks ONLY to the existing Go backend (same origin). No other file is needed.
+
+  Styling: Tailwind CSS via the Play CDN (next line). If your network blocks cdn.tailwindcss.com the page shows a
+  notice at the top; in that case host the Tailwind Play script yourself and change this one src.
+-->
+<!-- <script src="https://cdn.tailwindcss.com"></script>
+<script>
+  // Brand colours for the utility classes used below. Guarded so a blocked CDN does not raise an error here.
+  try {
+    tailwind.config = { theme: { extend: { colors: {
+      brand: { DEFAULT: '#c9252d', dark: '#a81d24', soft: '#fdecec' }
+    } } } };
+  } catch (e) { /* CDN not available: the page shows a notice (see bottom of the file) */ }
+</script> -->
+    <link rel='stylesheet'href="./tailwind.css">
+
+<style>
+  /* Minimal critical CSS that must work even if Tailwind did not load. */
+  .hidden { display: none !important; }
+  @keyframes aro-spin { to { transform: rotate(360deg); } }
+  @keyframes aro-slide { 0% { margin-left: -40%; } 100% { margin-left: 100%; } }
+  .aro-spin { animation: aro-spin .9s linear infinite; }
+  .aro-indeterminate > span { display: block; width: 40%; animation: aro-slide 1.3s ease-in-out infinite; }
+  @media (prefers-reduced-motion: reduce) { .aro-spin, .aro-indeterminate > span { animation: none; } }
+  body { font-family: Inter, "Segoe UI", system-ui, -apple-system, Roboto, "Helvetica Neue", Arial, sans-serif; }
+</style>
+</head>
+
+<body class="min-h-screen bg-slate-100 text-slate-800 antialiased">
+<noscript>
+  <div style="padding:16px;background:#fdecec;color:#7f1d1d;font:14px sans-serif">
+    JavaScript is required to use the ARO Dump Collection Portal.
+  </div>
+</noscript>
+<div id="style-warning" class="hidden" style="padding:12px 16px;background:#fff3d6;border-bottom:1px solid #f0d890;color:#7a5200;font:14px sans-serif"></div>
+
+<!-- ========================= Header ========================= -->
+<header class="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur">
+  <div class="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-3">
+    <div class="flex items-center gap-3">
+      <div style="padding:12px" class="flex padding:16px; h-10 items-center justify-center rounded-lg bg-brand text-sm font-bold tracking-wide text-white" aria-hidden="true">OPENSHIFT</div>
+      <div>
+        <h1 class="text-lg font-semibold leading-tight text-slate-900">OpenShift Dump Collection Portal</h1>
+        <p class="text-xs text-slate-500">Collect thread dumps, heap dumps and TCP captures from OpenShift workloads with your own permissions.</p>
+      </div>
+    </div>
+    <div id="session-chip" class="flex items-center gap-2 rounded-full border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-600" role="status" aria-live="polite"></div>
+  </div>
+  <nav class="mx-auto max-w-6xl px-4" aria-label="Primary">
+    <div id="tablist" class="-mb-px flex gap-6" role="tablist"></div>
+  </nav>
+</header>
+
+<!-- ========================= Views ========================= -->
+<main class="mx-auto max-w-6xl px-4 py-6">
+  <section id="view-collect" role="tabpanel" aria-labelledby="tab-collect"></section>
+  <section id="view-history" role="tabpanel" aria-labelledby="tab-history" class="hidden"></section>
+</main>
+
+<div id="toasts" class="pointer-events-none fixed right-4 top-4 z-50 flex w-full max-w-sm flex-col gap-2" aria-live="polite"></div>
+<div id="modal-root"></div>
+
+<script>
+(() => {
+'use strict';
+
+/* =====================================================================================================
+   1. CONFIGURATION
+   Everything a deployer may want to change is here. Optionally define window.PORTAL_CONFIG BEFORE this
+   script to override any top-level key (shallow merge).
+   ===================================================================================================== */
+const CONFIG = Object.assign({
+  apiBase: '',                 // same origin as the Go backend
+  requestTimeoutMs: 30000,     // default per request
+  startTimeoutMs: 120000,      // collection start can create several pods
+  pollMs: 3000,                // status polling interval (dumps); TCP is polled every tcpPollEvery ticks
+  tcpPollEvery: 2,             // existing page polled TCP every 5 s; 2 x 3 s keeps that order of magnitude
+  historyRefreshMs: 10000,     // History tab: refresh interval, only while a listed collection is still running
+  toastMs: 5000
+}, window.PORTAL_CONFIG || {});
+
+/* Defaults and limits. These mirror what the Go backend uses/enforces today (capture.DefaultConfig,
+   diag.Manager.Normalize, heapdump.Manager.Normalize and the ranges of the previous page). The backend remains
+   the authority: its validation messages are always shown. Empty optional fields are omitted so the backend
+   applies its own defaults. */
+const DEFAULTS = {
+  thread: { count: '3', intervalSec: '5', maxSizeMb: '50', timeoutSec: '' },
+  heap:   { maxSizeMb: '4096', timeoutSec: '', allObjects: false, ack: false },
+  tcp:    { duration: '300', fileSizeMb: '20', rotation: '5', snaplen: '0', filter: '',
+            includeRouter: false, routerFilter: '', routerFilterAuto: true }
+};
+const LIMITS = {
+  thread: { count: [1, 10], intervalSec: [1, 60], maxSizeMb: [1, 200], timeoutSec: [10, 1800] },
+  heap:   { maxSizeMb: [1, null], timeoutSec: [60, 7200] },
+  tcp:    { duration: [1, 3600], fileSizeMb: [1, 500], rotation: [1, 100], snaplen: [0, 65535] }
+};
+const TYPES = [
+  { id: 'thread', label: 'Thread Dump' },
+  { id: 'heap',   label: 'Heap Dump' },
+  { id: 'tcp',    label: 'TCP Dump' }
+];
+const TYPE_LABEL = { thread: 'Thread', heap: 'Heap', tcp: 'TCP' };
+const SIDECARS = ['istio-proxy', 'linkerd-proxy', 'oauth-proxy', 'envoy', 'vault-agent', 'jaeger-agent', 'otel-agent'];
+const ROUTER = { namespace: 'openshift-ingress', deployment: 'router-default' };   // as used by the backend
+
+/* =====================================================================================================
+   2. SMALL UTILITIES
+   ===================================================================================================== */
+const $ = (id) => document.getElementById(id);
+let uidCounter = 0;
+const uid = (p) => (p || 'id') + '-' + (++uidCounter) + '-' + Math.random().toString(36).slice(2, 7);
+
+/* Remove anything that looks like an OpenShift token from text before it can reach the UI. */
+function scrub(text) {
+  return String(text == null ? '' : text).replace(/sha256~[A-Za-z0-9_\-]+/g, '[token hidden]');
+}
+function clip(text, n) { text = String(text == null ? '' : text); return text.length > n ? text.slice(0, n - 1) + '…' : text; }
+function fmtDuration(sec) {
+  if (sec == null || !isFinite(sec) || sec < 0) return '—';
+  sec = Math.round(sec);
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  return h > 0 ? h + 'h ' + m + 'm ' + s + 's' : m > 0 ? m + 'm ' + s + 's' : s + 's';
+}
+function fmtBytes(n) {
+  if (n == null || !isFinite(n) || n <= 0) return '—';
+  if (n >= 1073741824) return (n / 1073741824).toFixed(2) + ' GB';
+  if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
+  return Math.max(1, Math.round(n / 1024)) + ' KB';
+}
+function fmtDate(ms) { return ms ? new Date(ms).toLocaleString() : '—'; }
+function shortId(id) { id = String(id || ''); return id.length > 10 ? id.slice(0, 8) + '…' : id || '—'; }
+function parseTime(v) { const t = v ? Date.parse(v) : NaN; return isNaN(t) ? null : t; }
+function plural(n, one, many) { return n + ' ' + (n === 1 ? one : many || one + 's'); }
+
+/* Safe DOM builder: everything goes through textContent / text nodes, never innerHTML. */
+const PROP_KEYS = new Set(['id', 'value', 'checked', 'disabled', 'type', 'placeholder', 'title', 'selected', 'hidden',
+  'htmlFor', 'name', 'href', 'rel', 'target', 'min', 'max', 'step', 'autocomplete', 'readOnly',
+  'colSpan', 'tabIndex', 'rows', 'open']);
+function h(tag, props) {
+  const node = document.createElement(tag);
+  if (props) {
+    for (const k of Object.keys(props)) {
+      const v = props[k];
+      if (v === undefined || v === null || v === false) continue;
+      if (k === 'class') node.className = v;
+      else if (k === 'text') node.textContent = v;
+      else if (k === 'on') { for (const ev of Object.keys(v)) node.addEventListener(ev, v[ev]); }
+      else if (k === 'data') { for (const d of Object.keys(v)) node.dataset[d] = v[d]; }
+      else if (PROP_KEYS.has(k)) node[k] = v;
+      else node.setAttribute(k, v === true ? '' : String(v));
+    }
+  }
+  for (let i = 2; i < arguments.length; i++) appendKid(node, arguments[i]);
+  return node;
+}
+function appendKid(node, kid) {
+  if (kid == null || kid === false) return;
+  if (Array.isArray(kid)) { kid.forEach((k) => appendKid(node, k)); return; }
+  node.appendChild(typeof kid === 'object' ? kid : document.createTextNode(String(kid)));
+}
+function clear(node) { node.replaceChildren(); return node; }
+function setKids(node) { node.replaceChildren(); for (let i = 1; i < arguments.length; i++) appendKid(node, arguments[i]); return node; }
+const show = (n) => n.classList.remove('hidden');
+const hide = (n) => n.classList.add('hidden');
+const toggle = (n, on) => (on ? show(n) : hide(n));
+
+/* Tailwind class sets used by the reusable components. */
+const C = {
+  card: 'rounded-xl border border-slate-200 bg-white shadow-sm',
+  cardHead: 'flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-5 py-4',
+  cardBody: 'p-5',
+  h2: 'text-base font-semibold text-slate-900',
+  h3: 'text-sm font-semibold text-slate-900',
+  muted: 'text-xs text-slate-500',
+  label: 'mb-1 block text-xs font-semibold text-slate-600',
+  input: 'block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder-slate-400 shadow-sm focus:border-brand focus:outline-none focus:ring-2 focus:ring-red-200 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-400',
+  inputErr: 'border-red-400 focus:border-red-500 focus:ring-red-200',
+  btn: 'inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold shadow-sm focus:outline-none focus:ring-2 disabled:cursor-not-allowed disabled:opacity-50',
+  btnPrimary: 'bg-brand text-white hover:bg-brand-dark focus:ring-red-300',
+  btnSecondary: 'border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 focus:ring-slate-300',
+  btnDanger: 'border border-red-300 bg-white text-red-700 hover:bg-red-50 focus:ring-red-200',
+  btnSm: '!px-2.5 !py-1 !text-xs',
+  link: 'text-xs font-semibold text-brand hover:underline',
+  th: 'whitespace-nowrap border-b border-slate-200 bg-slate-50 px-3 py-2 text-left text-xs font-semibold uppercase tracking-wide text-slate-500',
+  td: 'border-b border-slate-100 px-3 py-2 align-top text-sm text-slate-700'
+};
+const btnClass = (kind, small) => [C.btn, kind === 'primary' ? C.btnPrimary : kind === 'danger' ? C.btnDanger : C.btnSecondary, small ? C.btnSm : ''].join(' ');
+
+/* =====================================================================================================
+   3. CENTRAL API LAYER
+   Every backend call goes through request(). Contracts used (all exist in the Go backend today):
+     GET  /api/clusters                                        -> ["name", ...]
+     POST /api/auth/validate                                   -> {valid, username, error, rbac_warning}
+     GET  /api/namespaces                                      -> [{name,status}]
+     GET  /api/namespaces/{ns}/deployments                     -> [{name,namespace,replicas,ready_replicas}]
+     GET  /api/namespaces/{ns}/deployments/{dep}/pods          -> [{name,node_name,pod_ip,status,selectable}]
+     GET  /api/namespaces/{ns}/pods/{pod}/containers           -> {phase, containers:[{name,running}]}
+     TCP     POST /api/captures/start | GET /api/captures/{id}/status | POST .../stop | POST .../retry
+             GET  /api/captures/{id}/pods/{pod}/download       (zip)
+     Thread  POST /api/diagnostics/start | GET /api/diagnostics/status?ids= | POST /api/diagnostics/{id}/cancel
+             POST /api/diagnostics/{id}/ticket -> {url} (one-time download link)
+     Heap    POST /api/heapdump/start | GET /api/heapdump/status?ids= | POST /api/heapdump/{id}/cancel
+             POST /api/heapdump/{id}/ticket -> {url}
+     History GET  /api/history?search=&type=&status=&sort=&dir=&page=&page_size=  -> {items,total,page,page_size,pages,retention_days}
+             POST /api/history/{id}/ticket -> {url}   (thread/heap results, also after a backend restart)
+   Authentication: "Authorization: Bearer <OpenShift token>" and "X-Cluster: <cluster name>" on every call.
+   ===================================================================================================== */
+class ApiError extends Error {
+  constructor(message, kind, status, payload) {
+    super(message);
+    this.name = 'ApiError';
+    this.kind = kind;          // 'network' | 'timeout' | 'auth' | 'http' | 'parse'
+    this.status = status || 0;
+    this.payload = payload;
+  }
+}
+
+/* The token lives ONLY inside this closure: not in a global, not in the DOM, not in any storage, not in any URL. */
+const Session = (() => {
+  let token = null;
+  const info = { cluster: null, username: null, rbacWarning: null };
+  return {
+    get connected() { return token !== null && info.cluster !== null; },
+    get cluster() { return info.cluster; },
+    get username() { return info.username; },
+    get rbacWarning() { return info.rbacWarning; },
+    _token() { return token; },                       // used by the API layer only
+    set(t, cluster, username, rbacWarning) {
+      token = t; info.cluster = cluster; info.username = username; info.rbacWarning = rbacWarning || null;
+    },
+    clear() { token = null; info.cluster = null; info.username = null; info.rbacWarning = null; }
+  };
+})();
+
+let onSessionExpired = () => {};   // wired up later
+
+async function request(method, path, opts) {
+  opts = opts || {};
+  const headers = { Accept: 'application/json' };
+  if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
+  const auth = opts.auth === undefined ? 'session' : opts.auth;
+  if (auth === 'session') {
+    if (!Session.connected) throw new ApiError('You are not connected to a cluster.', 'auth', 401);
+    headers['Authorization'] = 'Bearer ' + Session._token();
+    headers['X-Cluster'] = Session.cluster;
+  } else if (auth && typeof auth === 'object') {               // explicit credentials (connect flow only)
+    headers['Authorization'] = 'Bearer ' + auth.token;
+    headers['X-Cluster'] = auth.cluster;
+  }
+  const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timeoutMs = opts.timeoutMs === undefined ? CONFIG.requestTimeoutMs : opts.timeoutMs;
+  let timedOut = false;
+  const timer = ctl && timeoutMs ? setTimeout(() => { timedOut = true; ctl.abort(); }, timeoutMs) : null;
+  let resp;
+  try {
+    resp = await fetch(CONFIG.apiBase + path, {
+      method, headers, credentials: 'same-origin',
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      signal: ctl ? ctl.signal : undefined
+    });
+  } catch (e) {
+    if (timer) clearTimeout(timer);
+    if (timedOut) throw new ApiError('The request timed out. The backend did not answer in time.', 'timeout');
+    throw new ApiError('Cannot reach the portal backend. Check your network connection and try again.', 'network');
+  }
+  if (timer) clearTimeout(timer);
+
+  if (opts.raw) {                                              // downloads: caller handles the Response
+    if (!resp.ok) throw await toApiError(resp, opts.suppressExpiry);
+    return resp;
+  }
+  const ctype = (resp.headers && resp.headers.get && resp.headers.get('content-type')) || '';
+  let data = null;
+  try { data = ctype.indexOf('json') >= 0 ? await resp.json() : await resp.text(); } catch (e) { data = null; }
+  if (!resp.ok) throw buildError(resp.status, data, opts.suppressExpiry);
+  if (ctype.indexOf('json') < 0 && opts.expectJson !== false && typeof data === 'string' && data !== '') {
+    throw new ApiError('The backend returned an unexpected (non-JSON) response.', 'parse', resp.status);
+  }
+  return data;
+}
+async function toApiError(resp, suppressExpiry) {
+  const ctype = (resp.headers && resp.headers.get && resp.headers.get('content-type')) || '';
+  let data = null;
+  try { data = ctype.indexOf('json') >= 0 ? await resp.json() : await resp.text(); } catch (e) { data = null; }
+  return buildError(resp.status, data, suppressExpiry);
+}
+function buildError(status, data, suppressExpiry) {
+  let msg = '';
+  if (data && typeof data === 'object') msg = data.error || data.message || '';
+  else if (typeof data === 'string') msg = data.trim();
+  msg = scrub(msg);
+  // The navigation handlers report an expired/invalid token as 502 "K8s API status 401: ..." (the Go code wraps the
+  // upstream status), while the diagnostics handlers return a real 401. Treat both as an expired session.
+  if (status === 502 && /K8s API status 401\b/.test(msg)) status = 401;
+  if (status === 401) {
+    if (!suppressExpiry) onSessionExpired();
+    return new ApiError(msg || 'Your session is invalid or has expired. Please reconnect.', 'auth', 401, data);
+  }
+  if (!msg) msg = status === 403 ? 'Access denied.' : status === 404 ? 'Not found.' : status >= 500 ? 'The backend reported an internal error.' : 'The request was rejected (HTTP ' + status + ').';
+  return new ApiError(clip(msg, 600), 'http', status, data);
+}
+const api = {
+  get: (p, o) => request('GET', p, o),
+  post: (p, body, o) => request('POST', p, Object.assign({ body: body === undefined ? undefined : body }, o || {})),
+  raw: (method, p, o) => request(method, p, Object.assign({ raw: true }, o || {}))
+};
+const enc = encodeURIComponent;
+
+/* =====================================================================================================
+   4. APPLICATION STATE
+   ===================================================================================================== */
+const state = {
+  tab: 'collect',
+  clusters: [],                // cluster names configured on the backend
+  clustersError: null,
+  clusterName: null,           // selected cluster in the dropdown
+  type: 'thread',
+  namespaces: [], nsLoading: false, nsError: null, ns: '',
+  deployments: [], depLoading: false, depError: null, dep: '',
+  pods: [], podsLoading: false, podsError: null,
+  selected: new Set(),         // selected application pods
+  containers: {},              // podName -> {status:'loading'|'ready'|'error', list:[{name,running}], choice, error}
+  routerPods: [], routerStatus: null, routerSelected: new Set(),
+  form: JSON.parse(JSON.stringify(DEFAULTS)),
+  fieldErrors: {},
+  formError: null,
+  busy: false,                 // a start request is in flight
+  jobs: [],                    // collections started from this tab, tracked live for the progress table (memory only)
+  batch: [],                   // local ids of the latest collection
+  history: { search: '', type: '', status: '', sortKey: 'startedAt', sortDir: 'desc', page: 1, pageSize: 10, loading: false, loaded: false, error: null, data: null },
+  advancedOpen: false, sessionExpired: false,
+  pollTimer: null, pollTick: 0
+};
+const seq = { ns: 0, dep: 0, pods: 0, router: 0 };
+const ui = {};                 // element references, filled by the view builders
+
+const selectedCluster = () => (state.clusters.indexOf(state.clusterName) >= 0 ? { name: state.clusterName } : null);
+
+/* =====================================================================================================
+   5. REUSABLE COMPONENTS
+   ===================================================================================================== */
+const ICON = {
+  ok:   'M5 13l4 4L19 7',
+  warn: 'M12 9v4m0 4h.01M10.3 4.3L2.6 18a2 2 0 001.7 3h15.4a2 2 0 001.7-3L13.7 4.3a2 2 0 00-3.4 0z',
+  err:  'M6 18L18 6M6 6l12 12',
+  info: 'M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z'
+};
+function icon(name, cls) {
+  const svg = document.createElementNS ? document.createElementNS('http://www.w3.org/2000/svg', 'svg') : h('span');
+  svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('fill', 'none'); svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2'); svg.setAttribute('stroke-linecap', 'round'); svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('class', cls || 'h-4 w-4'); svg.setAttribute('aria-hidden', 'true');
+  const p = document.createElementNS ? document.createElementNS('http://www.w3.org/2000/svg', 'path') : h('span');
+  p.setAttribute('d', ICON[name] || ICON.info);
+  svg.appendChild(p);
+  return svg;
+}
+function spinner(size) {
+  const s = document.createElementNS ? document.createElementNS('http://www.w3.org/2000/svg', 'svg') : h('span');
+  s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('class', 'aro-spin ' + (size || 'h-4 w-4')); s.setAttribute('aria-hidden', 'true');
+  const c = document.createElementNS ? document.createElementNS('http://www.w3.org/2000/svg', 'circle') : h('span');
+  c.setAttribute('cx', '12'); c.setAttribute('cy', '12'); c.setAttribute('r', '10'); c.setAttribute('fill', 'none');
+  c.setAttribute('stroke', 'currentColor'); c.setAttribute('stroke-width', '3'); c.setAttribute('stroke-dasharray', '32'); c.setAttribute('stroke-dashoffset', '12');
+  s.appendChild(c);
+  return s;
+}
+function loadingLine(text) { return h('div', { class: 'flex items-center gap-2 py-2 text-sm text-slate-500', role: 'status' }, spinner(), text); }
+
+const TONES = {
+  success: { box: 'border-green-200 bg-green-50 text-green-900', ic: 'text-green-600', i: 'ok' },
+  warning: { box: 'border-amber-200 bg-amber-50 text-amber-900', ic: 'text-amber-600', i: 'warn' },
+  error:   { box: 'border-red-200 bg-red-50 text-red-900', ic: 'text-red-600', i: 'err' },
+  info:    { box: 'border-blue-200 bg-blue-50 text-blue-900', ic: 'text-blue-600', i: 'info' }
+};
+function alertBox(tone, content, actions) {
+  const t = TONES[tone] || TONES.info;
+  return h('div', { class: 'flex items-start gap-3 rounded-lg border px-4 py-3 text-sm ' + t.box, role: tone === 'error' ? 'alert' : 'status' },
+    h('span', { class: 'mt-0.5 shrink-0 ' + t.ic }, icon(t.i)),
+    h('div', { class: 'min-w-0 flex-1 break-words' }, content),
+    actions ? h('div', { class: 'shrink-0' }, actions) : null);
+}
+function emptyState(title, message, action) {
+  return h('div', { class: 'flex flex-col items-center gap-2 px-4 py-10 text-center' },
+    h('div', { class: 'text-sm font-semibold text-slate-700' }, title),
+    message ? h('div', { class: 'max-w-md text-sm text-slate-500' }, message) : null,
+    action || null);
+}
+
+/* Status mapping: backend raw values -> {key, label}. Raw values:
+     thread/heap : queued, in_progress, complete, error, timed_out, cancelled
+     TCP         : not_started, in_progress, complete, error, timed_out, stopped, stopping (+ extraction_status) */
+const BADGE = {
+  pending:   'bg-amber-100 text-amber-800 ring-amber-200',
+  running:   'bg-blue-100 text-blue-800 ring-blue-200',
+  completed: 'bg-green-100 text-green-800 ring-green-200',
+  failed:    'bg-red-100 text-red-800 ring-red-200',
+  cancelled: 'bg-slate-200 text-slate-700 ring-slate-300'
+};
+function statusInfo(job) {
+  const raw = job.rawStatus || '';
+  if (job.cancelRequested && (raw === 'in_progress' || raw === 'queued' || raw === 'not_started' || raw === '')) {
+    return { key: 'running', label: job.type === 'tcp' ? 'Stopping' : 'Cancelling' };
+  }
+  switch (raw) {
+    case 'queued': case 'not_started': return { key: 'pending', label: 'Pending' };
+    case 'in_progress': return { key: 'running', label: 'Running' };
+    case 'stopping': return { key: 'running', label: 'Stopping' };
+    case 'complete':
+      if (job.type === 'tcp') {
+        if (job.extraction === 'pending' || job.extraction === 'extracting') return { key: 'running', label: 'Extracting files' };
+        if (job.extraction === 'failed') return { key: 'failed', label: 'Extraction failed' };
+      }
+      return { key: 'completed', label: 'Completed' };
+    case 'error': return { key: 'failed', label: 'Failed' };
+    case 'timed_out': return { key: 'failed', label: 'Timed out' };
+    case 'cancelled': return { key: 'cancelled', label: 'Cancelled' };
+    case 'stopped': return { key: 'cancelled', label: 'Stopped' };
+    default: return { key: 'pending', label: raw ? clip(raw, 24) : 'Pending' };
+  }
+}
+function statusBadge(job) {
+  const s = statusInfo(job);
+  return h('span', { class: 'inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-0.5 text-xs font-semibold ring-1 ring-inset ' + BADGE[s.key], title: job.rawStatus || '' },
+    s.key === 'running' ? spinner('h-3 w-3') : null, s.label);
+}
+const isActive = (job) => { const k = statusInfo(job).key; return k === 'pending' || k === 'running'; };
+const isCancellable = (job) => isActive(job) && !job.cancelRequested && job.rawStatus !== 'stopping' &&
+  !(job.type === 'tcp' && job.extraction && job.extraction !== '');
+
+/* ---------- Toasts (no alert() anywhere in this file) ---------- */
+function toast(kind, message, ms) {
+  const t = TONES[kind === 'error' ? 'error' : kind === 'warning' ? 'warning' : kind === 'success' ? 'success' : 'info'];
+  const node = h('div', { class: 'pointer-events-auto flex items-start gap-3 rounded-lg border bg-white px-4 py-3 text-sm shadow-lg ' + t.box, role: kind === 'error' ? 'alert' : 'status' },
+    h('span', { class: 'mt-0.5 shrink-0 ' + t.ic }, icon(t.i)),
+    h('div', { class: 'min-w-0 flex-1 break-words' }, clip(scrub(message), 400)),
+    h('button', { type: 'button', class: 'shrink-0 text-slate-400 hover:text-slate-700', 'aria-label': 'Dismiss', on: { click: () => node.remove() } }, '×'));
+  const root = $('toasts');
+  root.appendChild(node);
+  while (root.children.length > 5) root.removeChild(root.children[0]);
+  setTimeout(() => node.remove(), ms || (kind === 'error' ? CONFIG.toastMs + 3000 : CONFIG.toastMs));
+  return node;
+}
+
+/* ---------- Modals ---------- */
+const modals = [];
+function openModal(o) {
+  const titleId = uid('modal-title');
+  const bodyWrap = h('div', { class: 'px-6 py-4 text-sm text-slate-700' }, o.body);
+  const footer = h('div', { class: 'flex flex-wrap items-center justify-end gap-2 border-t border-slate-100 bg-slate-50 px-6 py-3' });
+  const panel = h('div', { class: 'relative w-full ' + (o.wide ? 'max-w-2xl' : 'max-w-lg') + ' overflow-hidden rounded-xl bg-white shadow-2xl', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': titleId },
+    h('div', { class: 'flex items-start justify-between gap-4 border-b border-slate-100 px-6 py-4' },
+      h('div', null, h('h2', { id: titleId, class: 'text-base font-semibold text-slate-900' }, o.title),
+        o.subtitle ? h('p', { class: 'mt-0.5 text-xs text-slate-500' }, o.subtitle) : null),
+      h('button', { type: 'button', class: 'rounded p-1 text-slate-400 hover:text-slate-700', 'aria-label': 'Close', on: { click: () => api2.close('dismiss') } }, '×')),
+    bodyWrap, footer);
+  const scrim = h('div', { class: 'fixed inset-0 z-40 flex items-center justify-center bg-slate-900/50 p-4', on: { mousedown: (e) => { if (e.target === scrim) api2.close('dismiss'); } } }, panel);
+  const entry = { scrim, panel, locked: false, api: null };
+  const api2 = {
+    root: panel, body: bodyWrap, footer,
+    setLocked(v) { entry.locked = v; },
+    setActions(actions) { setKids(footer, actions); },
+    close(reason) {
+      if (entry.locked && reason === 'dismiss') return;
+      const i = modals.indexOf(entry); if (i >= 0) modals.splice(i, 1);
+      scrim.remove();
+      if (entry.prevFocus && entry.prevFocus.focus) { try { entry.prevFocus.focus(); } catch (e) { /* ignore */ } }
+      if (o.onClose) o.onClose(reason);
+    }
+  };
+  entry.api = api2;
+  api2.setActions(o.actions || []);
+  entry.prevFocus = document.activeElement;
+  modals.push(entry);
+  $('modal-root').appendChild(scrim);
+  const f = o.focus ? o.focus() : null;
+  if (f && f.focus) f.focus();
+  return api2;
+}
+function closeTopModal() { const m = modals[modals.length - 1]; if (m) m.api.close('dismiss'); }
+
+/* Confirmation dialog -> Promise<boolean> */
+function confirmDialog(o) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v) => { if (!done) { done = true; resolve(v); } };
+    const m = openModal({
+      title: o.title, body: o.body, onClose: () => finish(false),
+      actions: [
+        h('button', { type: 'button', class: btnClass('secondary'), on: { click: () => m.close('cancel') } }, o.cancelLabel || 'Cancel'),
+        h('button', { type: 'button', class: btnClass(o.danger ? 'danger' : 'primary'), on: { click: () => { finish(true); m.close('ok'); } } }, o.confirmLabel || 'Confirm')
+      ]
+    });
+  });
+}
+
+
+
+/* ---------- Form controls ---------- */
+function selectEl(options, value, onChange, attrs) {
+  const sel = h('select', Object.assign({ class: C.input }, attrs || {}));
+  fillSelect(sel, options, value);
+  if (onChange) sel.addEventListener('change', () => onChange(sel.value));
+  return sel;
+}
+function fillSelect(sel, options, value) {
+  clear(sel);
+  options.forEach((o) => sel.appendChild(h('option', { value: o.value, selected: o.value === value }, o.label)));
+  sel.value = value == null ? '' : value;
+}
+function field(label, control, extra) {
+  extra = extra || {};
+  const err = h('p', { class: 'mt-1 hidden text-xs text-red-600', role: 'alert' });
+  const wrap = h('div', { class: extra.class || '' },
+    label ? h('label', { class: C.label, htmlFor: extra.forId || (control && control.id) || '' }, label, extra.required ? h('span', { class: 'ml-0.5 text-red-600' }, '*') : null) : null,
+    control,
+    extra.hint ? h('p', { class: 'mt-1 text-xs text-slate-500' }, extra.hint) : null,
+    err);
+  wrap._err = err;
+  return wrap;
+}
+function setErr(wrap, control, msg) {
+  if (!wrap || !wrap._err) return;
+  wrap._err.textContent = msg || '';
+  toggle(wrap._err, !!msg);
+  if (control && control.classList) {
+    C.inputErr.split(' ').forEach((c) => (msg ? control.classList.add(c) : control.classList.remove(c)));
+  }
+}
+
+/* =====================================================================================================
+   6. JOBS: model, polling, cancel, retry, download
+   A "job" is one pod of one collection. Thread/heap: one backend job_id per pod. TCP: one capture_id shared by
+   the pods of a collection (backendId = capture_id, podKey = target pod name).
+   History is kept in memory of this tab only: the backend has no endpoint that lists past jobs.
+   ===================================================================================================== */
+function newJob(p) {
+  const j = Object.assign({
+    id: uid('job'), type: 'thread', cluster: null, namespace: '', deployment: '', pod: '', container: '',
+    backendId: '', podKey: '', capturePod: '', requestedBy: null, startedAt: Date.now(), finishedAt: null, durationSec: null,
+    rawStatus: '', stage: '', error: '', warning: '', extraction: '', downloadable: false, fileName: '', sizeBytes: 0,
+    bytesDone: 0, bytesTotal: 0, serverElapsed: null, cancelRequested: false, gone: false, isRouter: false, notified: false, failures: 0
+  }, p);
+  state.jobs.unshift(j);
+  if (state.jobs.length > CONFIG.maxHistory) state.jobs.length = CONFIG.maxHistory;
+  return j;
+}
+const jobById = (id) => state.jobs.find((j) => j.id === id);
+const batchJobs = () => state.batch.map(jobById).filter(Boolean);
+const jobDuration = (j) => {
+  if (j.durationSec != null) return j.durationSec;
+  if (j.serverElapsed != null) return j.serverElapsed;
+  return Math.max(0, (Date.now() - j.startedAt) / 1000);
+};
+
+function noteTerminal(j) {
+  if (j.notified) return;
+  const k = statusInfo(j).key;
+  if (k === 'running' || k === 'pending') return;
+  j.notified = true;
+  j.finishedAt = Date.now();
+  j.durationSec = j.serverElapsed != null ? j.serverElapsed : Math.max(0, (j.finishedAt - j.startedAt) / 1000);
+  const what = TYPE_LABEL[j.type] + ' dump of ' + j.pod;
+  if (k === 'completed') toast('success', what + ' completed.' + (j.downloadable ? ' It is ready to download.' : ''));
+  else if (k === 'failed') toast('error', what + ' failed: ' + clip(j.error || statusInfo(j).label, 160));
+  else if (k === 'cancelled') toast('info', what + ' was ' + statusInfo(j).label.toLowerCase() + '.');
+}
+
+/* ---------- applying backend data ---------- */
+function applyDiagView(j, v) {
+  j.rawStatus = v.status || j.rawStatus;
+  j.stage = v.stage || '';
+  j.error = v.error || '';
+  j.warning = v.warning || '';
+  j.downloadable = !!v.downloadable;
+  j.fileName = v.file || j.fileName;
+  j.sizeBytes = v.size_bytes || 0;
+  j.bytesDone = v.bytes_done || 0;
+  j.bytesTotal = v.bytes_total || 0;
+  j.serverElapsed = typeof v.elapsed_seconds === 'number' ? v.elapsed_seconds : j.serverElapsed;
+  const st = parseTime(v.started_at) || parseTime(v.created_at);
+  if (st && !j.notified) j.startedAt = st;
+  j.gone = false; j.failures = 0;
+  noteTerminal(j);
+}
+function applyTcpPod(j, p) {
+  j.rawStatus = p.status || j.rawStatus;
+  j.capturePod = p.capture_pod || j.capturePod;
+  j.error = p.error || '';
+  j.extraction = p.extraction_status || '';
+  j.downloadable = !!p.downloadable;
+  j.serverElapsed = typeof p.elapsed_seconds === 'number' ? p.elapsed_seconds : j.serverElapsed;
+  const st = parseTime(p.started_at);
+  if (st && !j.notified) j.startedAt = st;
+  if (j.rawStatus !== 'stopping') j.cancelRequested = j.cancelRequested && isActive(j);
+  j.gone = false; j.failures = 0;
+  noteTerminal(j);
+}
+function markGone(j, why) {
+  j.gone = true;
+  j.downloadable = false;
+  if (isActive(j)) { j.rawStatus = 'error'; j.error = why; }
+  else if (!j.error && statusInfo(j).key === 'completed') j.error = '';
+  j.notified = false; noteTerminal(j);
+}
+
+/* ---------- polling ---------- */
+const inflight = new Set();
+const statusPath = (type) => (type === 'heap' ? '/api/heapdump/status' : '/api/diagnostics/status');
+
+async function pollDiag(type, jobs) {
+  const key = 'diag:' + type + ':' + Session.cluster;
+  if (inflight.has(key)) return;
+  inflight.add(key);
+  try {
+    for (let i = 0; i < jobs.length; i += 50) {
+      const chunk = jobs.slice(i, i + 50);
+      const ids = Array.from(new Set(chunk.map((j) => j.backendId)));
+      const data = await api.get(statusPath(type) + '?ids=' + enc(ids.join(',')));
+      const views = {};
+      ((data && data.jobs) || []).forEach((v) => { views[v.job_id] = v; });
+      chunk.forEach((j) => {
+        const v = views[j.backendId];
+        if (v) applyDiagView(j, v);
+        else markGone(j, 'The backend no longer reports this job (it may have restarted). Any file already stored on the server is not listed here.');
+      });
+    }
+  } catch (e) {
+    handlePollError(jobs, e);
+  } finally { inflight.delete(key); }
+}
+async function pollTcp(captureId, jobs) {
+  const key = 'tcp:' + captureId;
+  if (inflight.has(key)) return;
+  inflight.add(key);
+  try {
+    const data = await api.get('/api/captures/' + enc(captureId) + '/status');
+    const pods = {};
+    ((data && data.pods) || []).forEach((p) => { pods[p.target_pod] = p; });
+    jobs.forEach((j) => { const p = pods[j.podKey]; if (p) applyTcpPod(j, p); });
+  } catch (e) {
+    if (e.status === 404) jobs.forEach((j) => markGone(j, 'The capture session is no longer known to the backend (it may have restarted or the files expired).'));
+    else handlePollError(jobs, e);
+  } finally { inflight.delete(key); }
+}
+function handlePollError(jobs, e) {
+  if (e && e.kind === 'auth') return;                         // the session handler already ran
+  jobs.forEach((j) => { j.failures = (j.failures || 0) + 1; });
+  if (jobs.some((j) => j.failures === 5)) toast('warning', 'Lost contact with the backend while tracking collections. Retrying…');
+}
+
+/* One polling pass over the collections that are still running. */
+async function pollJobs(o) {
+  if (!Session.connected) return 0;
+  const cluster = Session.cluster;
+  const pool = state.jobs.filter((j) => j.cluster === cluster && j.backendId && isActive(j));
+  const tasks = [];
+  if (o.diag !== false) {
+    ['thread', 'heap'].forEach((t) => { const js = pool.filter((j) => j.type === t); if (js.length) tasks.push(pollDiag(t, js)); });
+  }
+  if (o.tcp !== false) {
+    const caps = {};
+    pool.filter((j) => j.type === 'tcp').forEach((j) => { (caps[j.backendId] = caps[j.backendId] || []).push(j); });
+    Object.keys(caps).forEach((cid) => tasks.push(pollTcp(cid, caps[cid])));
+  }
+  await Promise.all(tasks);
+  renderProgress(); updateChrome();
+  if (!state.jobs.some((j) => j.cluster === cluster && isActive(j))) stopPolling();
+  return pool.length;
+}
+const pollOnce = () => pollJobs({});
+function ensurePolling() {
+  if (state.pollTimer) return;
+  state.pollTimer = setInterval(() => {
+    state.pollTick++;
+    if (!Session.connected || !state.jobs.some((j) => j.cluster === Session.cluster && isActive(j))) { stopPolling(); return; }
+    pollJobs({ tcp: state.pollTick % CONFIG.tcpPollEvery === 0 });
+  }, CONFIG.pollMs);
+}
+function stopPolling() { if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; } }
+
+/* ---------- cancel / stop ---------- */
+async function cancelJobs(jobs, opts) {
+  jobs = jobs.filter(isCancellable);
+  if (!jobs.length) { toast('info', 'There is nothing to cancel.'); return; }
+  const tcp = jobs.filter((j) => j.type === 'tcp');
+  const hasTcp = tcp.length > 0;
+  const ok = await confirmDialog({
+    title: 'Cancel collection?', danger: true, confirmLabel: 'Cancel collection', cancelLabel: 'Keep running',
+    body: h('div', { class: 'space-y-2' },
+      h('p', null, 'This will cancel ' + plural(jobs.length, 'running collection') + ' on ' + (Session.cluster || 'the cluster') + '.'),
+      hasTcp ? h('p', { class: 'text-slate-500' }, 'TCP captures are stopped gracefully: the capture ends early and the files captured so far are still collected.') : null,
+      jobs.some((j) => j.type === 'heap' || j.type === 'thread') ? h('p', { class: 'text-slate-500' }, 'Nothing is kept for cancelled thread or heap dumps, and any temporary file in the container is removed.') : null)
+  });
+  if (!ok) return;
+  const results = { ok: 0, fail: [] };
+  const tcpDone = new Set();
+  for (const j of jobs) {
+    try {
+      if (j.type === 'tcp') {
+        if (tcpDone.has(j.backendId)) { j.cancelRequested = true; continue; }
+        tcpDone.add(j.backendId);
+        await api.post('/api/captures/' + enc(j.backendId) + '/stop');
+        state.jobs.filter((x) => x.type === 'tcp' && x.backendId === j.backendId && isActive(x)).forEach((x) => { x.cancelRequested = true; });
+      } else {
+        const base = j.type === 'heap' ? '/api/heapdump/' : '/api/diagnostics/';
+        await api.post(base + enc(j.backendId) + '/cancel');
+        j.cancelRequested = true;
+      }
+      results.ok++;
+    } catch (e) {
+      if (e.status === 409) { results.ok++; j.cancelRequested = true; }               // already stopping/finished
+      else if (e.kind !== 'auth') results.fail.push(j.pod + ': ' + e.message);
+    }
+  }
+  if (results.fail.length) toast('error', 'Could not cancel ' + plural(results.fail.length, 'collection') + ' — ' + results.fail[0]);
+  if (results.ok) toast('info', 'Cancellation requested. Status will update shortly.');
+  renderProgress(); updateChrome();
+  ensurePolling();
+  pollOnce();
+}
+
+/* ---------- retry (TCP only, existing backend capability) ---------- */
+async function retryJob(j) {
+  if (j.type !== 'tcp') return;
+  try {
+    const data = await api.post('/api/captures/' + enc(j.backendId) + '/retry', { pod_name: j.podKey, namespace: j.isRouter ? ROUTER.namespace : j.namespace });
+    j.rawStatus = (data && data.status) || 'in_progress';
+    j.capturePod = (data && data.capture_pod) || j.capturePod;
+    j.error = ''; j.extraction = ''; j.downloadable = false; j.cancelRequested = false;
+    j.notified = false; j.finishedAt = null; j.durationSec = null; j.serverElapsed = null; j.startedAt = Date.now();
+    toast('info', 'Retrying the capture on ' + j.pod + '.');
+    renderProgress(); updateChrome();
+    ensurePolling();
+  } catch (e) {
+    if (e.kind !== 'auth') toast('error', 'Retry failed: ' + e.message);
+  }
+}
+
+/* ---------- download ---------- */
+function triggerBrowserDownload(href, filename) {
+  const a = h('a', { href, rel: 'noopener' });
+  if (filename) a.setAttribute('download', filename);
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+function filenameFromDisposition(cd, fallback) {
+  if (!cd) return fallback;
+  let m = /filename\*=UTF-8''([^;]+)/i.exec(cd);
+  if (m) { try { return decodeURIComponent(m[1]); } catch (e) { /* fall through */ } }
+  m = /filename="?([^";]+)"?/i.exec(cd);
+  return m ? m[1] : fallback;
+}
+async function downloadJob(j) {
+  if (!j.downloadable) { toast('warning', 'There is no file to download for this collection.'); return false; }
+  if (!Session.connected || Session.cluster !== j.cluster) {
+    toast('warning', 'Connect to ' + j.cluster + ' to download this result.'); return false;
+  }
+  try {
+    if (j.type === 'tcp') {
+      const resp = await api.raw('GET', '/api/captures/' + enc(j.backendId) + '/pods/' + enc(j.podKey) + '/download', { timeoutMs: 0 });
+      const name = filenameFromDisposition(resp.headers.get('content-disposition'), 'capture-' + j.podKey + '.zip');
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      triggerBrowserDownload(url, name);
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+      toast('success', 'Downloading ' + name + '.');
+    } else {
+      const base = j.type === 'heap' ? '/api/heapdump/' : '/api/diagnostics/';
+      const data = await api.post(base + enc(j.backendId) + '/ticket');
+      if (!data || typeof data.url !== 'string' || !/^\/(?!\/)/.test(data.url)) throw new ApiError('The backend did not return a valid download link.', 'parse');
+      triggerBrowserDownload(CONFIG.apiBase + data.url, null);                 // one-time link, streamed natively by the browser
+      toast('success', 'Download started' + (j.fileName ? ': ' + j.fileName : '') + '.');
+    }
+    return true;
+  } catch (e) {
+    if (e.kind !== 'auth') toast('error', 'Download failed: ' + e.message);
+    return false;
+  }
+}
+async function downloadMany(jobs) {
+  const ready = jobs.filter((j) => j.downloadable);
+  if (!ready.length) { toast('warning', 'No result is ready to download yet.'); return; }
+  if (ready.length > 1) toast('info', 'Starting ' + ready.length + ' downloads. Your browser may ask to allow multiple downloads.');
+  for (let i = 0; i < ready.length; i++) {
+    await downloadJob(ready[i]);
+    if (i < ready.length - 1) await new Promise((r) => setTimeout(r, 700));
+  }
+}
+
+/* =====================================================================================================
+   7. CHROME (header chip, tabs)
+   ===================================================================================================== */
+function renderChip() {
+  const chip = $('session-chip');
+  let dot = 'bg-slate-300', text = 'Not connected';
+  if (Session.connected) { dot = 'bg-green-500'; text = 'Connected · ' + Session.cluster + ' · ' + Session.username; }
+  else if (state.sessionExpired) { dot = 'bg-amber-500'; text = 'Session expired — reconnect'; }
+  setKids(chip, h('span', { class: 'h-2 w-2 rounded-full ' + dot, 'aria-hidden': 'true' }), h('span', null, text));
+  chip.title = Session.connected ? 'Authenticated with your OpenShift token on ' + Session.cluster : '';
+}
+function renderTabs() {
+  const defs = [
+    { id: 'collect', label: 'Collect Dumps', badge: state.jobs.filter(isActive).length || null },
+    { id: 'history', label: 'History', badge: null }
+  ];
+  const list = $('tablist');
+  setKids(list, defs.map((d) => {
+    const on = state.tab === d.id;
+    return h('button', {
+      id: 'tab-' + d.id, type: 'button', role: 'tab', 'aria-selected': on ? 'true' : 'false', 'aria-controls': 'view-' + d.id,
+      class: 'flex items-center gap-2 border-b-2 px-1 py-3 text-sm font-semibold focus:outline-none ' + (on ? 'border-brand text-brand' : 'border-transparent text-slate-500 hover:text-slate-800'),
+      on: { click: () => switchTab(d.id) }
+    }, d.label, d.badge ? h('span', { class: 'rounded-full px-2 py-0.5 text-[11px] ' + (on ? 'bg-brand text-white' : 'bg-slate-200 text-slate-700') }, String(d.badge)) : null);
+  }));
+}
+function switchTab(id) {
+  state.tab = id;
+  toggle($('view-collect'), id === 'collect');
+  toggle($('view-history'), id === 'history');
+  renderTabs();
+  if (id === 'history') onHistoryShown(); else stopHistoryRefresh();
+}
+function updateChrome() {
+  renderChip(); renderTabs(); updateActionStates();
+}
+
+/* =====================================================================================================
+   8. CLUSTER CONNECTION
+   ===================================================================================================== */
+async function loadClusters() {
+  state.clustersError = null;
+  renderConnection();
+  try {
+    const data = await api.get('/api/clusters', { auth: null });
+    if (!Array.isArray(data)) throw new ApiError('The backend returned an unexpected cluster list.', 'parse');
+    state.clusters = data.filter((n) => typeof n === 'string' && n);
+    if (state.clusters.indexOf(state.clusterName) < 0) state.clusterName = state.clusters.length === 1 ? state.clusters[0] : null;
+  } catch (e) {
+    state.clusters = []; state.clustersError = e.message;
+  }
+  ui.conn.loaded = true;
+  renderConnection();
+}
+
+function activeJobsOn(cluster) { return state.jobs.filter((j) => j.cluster === cluster && isActive(j)); }
+
+/* Changing the cluster must never keep a login that belongs to a different cluster. */
+async function applySelection(cluster) {
+  const switching = Session.connected && cluster !== Session.cluster;
+  if (switching) {
+    const active = activeJobsOn(Session.cluster).length;
+    const ok = await confirmDialog({
+      title: 'Disconnect from ' + Session.cluster + '?', confirmLabel: 'Disconnect and switch', danger: true,
+      body: h('div', { class: 'space-y-2' },
+        h('p', null, 'Your login is valid for ' + Session.cluster + ' only. Switching clusters disconnects you and clears the token from this page.'),
+        active ? h('p', { class: 'text-slate-500' }, plural(active, 'collection') + ' still running on ' + Session.cluster + ' will continue on the server. You can track them again after reconnecting to that cluster.') : null)
+    });
+    if (!ok) { renderConnection(); return false; }
+    disconnect('Disconnected from ' + Session.cluster + '.');
+  }
+  state.clusterName = cluster;
+  renderConnection();
+  return true;
+}
+async function onClusterChange(name) { await applySelection(name || null); }
+
+function disconnect(message, expired) {
+  stopPolling();
+  Session.clear();
+  state.sessionExpired = !!expired;
+  resetTarget(true);
+  resetHistory();
+  if (message) toast(expired ? 'warning' : 'info', message);
+  renderConnection(); renderTargetVisibility(); renderProgress(); updateChrome();
+}
+onSessionExpired = () => {
+  if (!Session.connected) return;
+  const c = Session.cluster;
+  closeAllModals();
+  disconnect('Your session on ' + c + ' has expired or the token was rejected. Reconnect to continue.', true);
+};
+function closeAllModals() { while (modals.length) modals[modals.length - 1].api.close('dismiss'); }
+
+function renderConnection() {
+  const c = ui.conn;
+  if (!c) return;
+  const list = state.clusters;
+  fillSelect(c.clusterSelect, [{ value: '', label: list.length ? 'Select a cluster…' : 'No clusters' }].concat(list.map((n) => ({ value: n, label: n }))), state.clusterName || '');
+  c.clusterSelect.disabled = list.length === 0;
+  c.connectBtn.disabled = !state.clusterName;
+  c.connectBtn.textContent = Session.connected && Session.cluster === state.clusterName ? 'Reconnect' : 'Connect';
+
+  clear(c.alert);
+  if (state.clustersError) {
+    c.alert.appendChild(alertBox('error', ['Unable to load the cluster list: ', state.clustersError],
+      h('button', { type: 'button', class: btnClass('secondary', true), on: { click: loadClusters } }, 'Retry')));
+    show(c.alert);
+  } else if (!state.clusters.length && c.loaded) {
+    c.alert.appendChild(alertBox('warning', 'No clusters are configured on the backend. Ask an administrator to add them to the clusters configuration.',
+      h('button', { type: 'button', class: btnClass('secondary', true), on: { click: loadClusters } }, 'Reload')));
+    show(c.alert);
+  } else hide(c.alert);
+  renderBanner();
+}
+function renderBanner() {
+  const box = ui.conn.banner;
+  const cl = selectedCluster();
+  clear(box);
+  if (!cl) {
+    box.appendChild(alertBox('info', 'Select a cluster, then connect with your OpenShift token.'));
+    return;
+  }
+  const connectedHere = Session.connected && Session.cluster === cl.name;
+  if (connectedHere) {
+    box.appendChild(h('div', { class: 'rounded-lg border border-green-200 bg-green-50 px-4 py-3' },
+      h('div', { class: 'flex flex-wrap items-start justify-between gap-3' },
+        h('div', { class: 'grid gap-x-8 gap-y-1 text-sm text-green-900 sm:grid-cols-2' },
+          h('div', null, h('span', { class: 'text-green-700' }, 'Authenticated as: '), h('strong', { 'data-test': 'banner-user' }, Session.username)),
+          h('div', null, h('span', { class: 'text-green-700' }, 'Cluster: '), h('strong', null, Session.cluster)),
+          h('div', { class: 'flex items-center gap-1.5' }, h('span', { class: 'text-green-700' }, 'Status: '),
+            h('span', { class: 'inline-flex items-center gap-1.5 font-semibold' }, h('span', { class: 'h-2 w-2 rounded-full bg-green-500', 'aria-hidden': 'true' }), 'Connected'))),
+        h('div', { class: 'flex gap-2' },
+          h('button', { type: 'button', class: btnClass('secondary', true), on: { click: () => openConnectModal() } }, 'Edit / Reconnect'),
+          h('button', { type: 'button', class: btnClass('secondary', true), on: { click: () => disconnect('Disconnected from ' + Session.cluster + '.') } }, 'Disconnect')))));
+    if (Session.rbacWarning) box.appendChild(h('div', { class: 'mt-3' }, alertBox('warning', [h('strong', null, 'Permissions: '), Session.rbacWarning])));
+    return;
+  }
+  box.appendChild(h('div', { class: 'rounded-lg border border-blue-200 bg-blue-50 px-4 py-3' },
+    h('div', { class: 'flex flex-wrap items-center gap-2' },
+      h('span', { class: 'text-sm font-bold text-slate-900' }, cl.name),
+      h('span', { class: 'rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-semibold text-amber-800' }, state.sessionExpired ? 'Session expired' : 'Not connected')),
+    h('p', { class: 'mt-1 text-xs text-slate-500' }, 'Everything runs with your own OpenShift permissions and is re-validated on the server.')));
+  box.appendChild(h('div', { class: 'mt-3 flex flex-wrap items-center gap-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900' },
+    h('span', null, state.sessionExpired ? 'Your session expired. Reconnect to this cluster.' : 'You are not connected to this cluster.'),
+    h('button', { type: 'button', class: btnClass('primary', true), on: { click: () => openConnectModal() } }, 'Connect with your token')));
+}
+
+function openConnectModal() {
+  const cl = selectedCluster();
+  if (!cl) { toast('warning', 'Select a cluster first.'); return; }
+  let submitting = false;
+  const input = h('input', { type: 'password', id: uid('token'), class: C.input + ' py-3 font-mono', placeholder: 'sha256~...', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'OpenShift token' });
+  const err = h('div', { class: 'mt-3 hidden' });
+  const showErr = (msg) => { clear(err); if (msg) { err.appendChild(alertBox('error', msg)); show(err); } else hide(err); };
+  const body = h('div', { class: 'space-y-4' },
+    h('div', null, h('p', { class: 'mb-2 font-semibold text-slate-800' }, 'How to get your token'),
+      h('ol', { class: 'list-decimal space-y-1 pl-5 text-slate-600' },
+        h('li', null, 'Log in to the OpenShift web console.'),
+        h('li', null, 'Click your username in the top-right corner.'),
+        h('li', null, 'Select ', h('strong', null, 'Copy login command'), '.'),
+        h('li', null, 'Select ', h('strong', null, 'Display Token'), '.'),
+        h('li', null, 'Copy the token value (it starts with ', h('code', { class: 'rounded bg-slate-100 px-1' }, 'sha256~'), ').'))),
+    h('div', null, h('label', { class: C.label, htmlFor: input.id }, 'OpenShift token'), input,
+      h('p', { class: 'mt-1 text-xs text-slate-500' }, 'The token is kept in this page\'s memory only. It is never saved to browser storage and is sent only to this portal over your connection.')),
+    err);
+  const cancelBtn = h('button', { type: 'button', class: btnClass('secondary') }, 'Cancel');
+  const connectBtn = h('button', { type: 'button', class: btnClass('primary') }, 'Connect');
+  const m = openModal({ title: 'Connect to ' + cl.name, subtitle: 'Authenticate with your own OpenShift token', body, actions: [cancelBtn, connectBtn], focus: () => input });
+  const setBusy = (b) => {
+    submitting = b; m.setLocked(b); input.disabled = b; cancelBtn.disabled = b; connectBtn.disabled = b;
+    setKids(connectBtn, b ? [spinner('h-4 w-4'), 'Connecting…'] : 'Connect');
+  };
+  async function submit() {
+    if (submitting) return;
+    let token = input.value.trim();
+    showErr('');
+    if (!token) { showErr('Enter your OpenShift token to continue.'); input.focus(); return; }
+    setBusy(true);
+    try {
+      const data = await api.post('/api/auth/validate', undefined, { auth: { token, cluster: cl.name }, suppressExpiry: true, timeoutMs: 25000 });
+      if (!data || data.valid !== true || !data.username) throw new ApiError((data && data.error) || 'The token was not accepted.', 'auth', 401);
+      if (Session.connected && Session.cluster !== cl.name) { stopPolling(); resetTarget(true); }
+      Session.set(token, cl.name, data.username, data.rbac_warning);
+      token = ''; input.value = '';
+      state.sessionExpired = false;
+      setBusy(false); m.close('connected');
+      toast('success', 'Connected to ' + cl.name + ' as ' + data.username + '.');
+      renderConnection(); renderTargetVisibility(); updateChrome();
+      loadNamespaces();
+      if (state.tab === 'history') loadHistory();
+      if (state.jobs.some((j) => j.cluster === cl.name && isActive(j))) { ensurePolling(); pollOnce(); }
+    } catch (e) {
+      token = '';
+      setBusy(false);
+      showErr(e.kind === 'auth' ? (e.message || 'Invalid or expired token.') : e.message);
+      input.focus();
+    }
+  }
+  connectBtn.addEventListener('click', submit);
+  cancelBtn.addEventListener('click', () => m.close('cancel'));
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
+}
+
+/* =====================================================================================================
+   9. TARGET: namespace -> deployment -> pods (-> containers)
+   ===================================================================================================== */
+function resetTarget(full) {
+  seq.ns++; seq.dep++; seq.pods++; seq.router++;
+  if (full) { state.namespaces = []; state.nsError = null; state.nsLoading = false; }
+  state.ns = ''; state.deployments = []; state.dep = ''; state.depError = null; state.depLoading = false;
+  state.pods = []; state.podsError = null; state.podsLoading = false;
+  state.selected = new Set(); state.containers = {};
+  state.routerPods = []; state.routerStatus = null; state.routerSelected = new Set();
+  state.fieldErrors = {}; state.formError = null;
+  if (ui.target) renderTarget();
+}
+async function loadNamespaces() {
+  const my = ++seq.ns;
+  state.nsLoading = true; state.nsError = null; state.namespaces = [];
+  renderTarget();
+  try {
+    const data = await api.get('/api/namespaces');
+    if (my !== seq.ns) return;
+    if (!Array.isArray(data)) throw new ApiError('The backend returned an unexpected namespace list.', 'parse');
+    state.namespaces = data.map((n) => n && n.name).filter(Boolean);
+  } catch (e) {
+    if (my !== seq.ns || e.kind === 'auth') return;
+    state.nsError = e.message;
+  }
+  state.nsLoading = false;
+  renderTarget();
+}
+async function onNamespaceChange(ns) {
+  seq.dep++; seq.pods++;
+  state.ns = ns; state.dep = ''; state.deployments = []; state.depError = null; state.pods = []; state.podsError = null;
+  state.selected = new Set(); state.containers = {}; state.routerSelected = new Set();
+
+  renderTarget();
+  if (!ns) return;
+  const my = ++seq.dep;
+  state.depLoading = true; renderTarget();
+  try {
+    const data = await api.get('/api/namespaces/' + enc(ns) + '/deployments');
+    if (my !== seq.dep) return;
+    if (!Array.isArray(data)) throw new ApiError('The backend returned an unexpected deployment list.', 'parse');
+    state.deployments = data;
+  } catch (e) {
+    if (my !== seq.dep || e.kind === 'auth') return;
+    state.depError = e.message;
+  }
+  state.depLoading = false;
+  renderTarget();
+}
+async function onDeploymentChange(dep) {
+  seq.pods++;
+  state.dep = dep; state.pods = []; state.podsError = null; state.selected = new Set(); state.containers = {};
+
+  renderTarget();
+  if (!dep) return;
+  await loadPods();
+}
+
+async function loadPods() {
+  const my = ++seq.pods;
+  const ns = state.ns, dep = state.dep;
+  state.podsLoading = true; state.podsError = null; renderPods();
+  try {
+    const data = await api.get('/api/namespaces/' + enc(ns) + '/deployments/' + enc(dep) + '/pods');
+    if (my !== seq.pods) return;
+    if (!Array.isArray(data)) throw new ApiError('The backend returned an unexpected pod list.', 'parse');
+    state.pods = data;
+  } catch (e) {
+    if (my !== seq.pods || e.kind === 'auth') return;
+    state.podsError = e.message;
+  }
+  state.podsLoading = false;
+  renderPods(); renderOptions(); updateActionStates();
+}
+function defaultContainer(list) {
+  const running = list.filter((c) => c.running);
+  const pool = running.length ? running : list;
+  const real = pool.filter((c) => SIDECARS.indexOf(c.name) < 0);
+  return (real[0] || pool[0] || { name: '' }).name;
+}
+async function loadContainers(pod) {
+  const cur = state.containers[pod];
+  if (cur && (cur.status === 'loading' || cur.status === 'ready')) return;
+  const ns = state.ns;
+  state.containers[pod] = { status: 'loading', list: [], choice: '', error: '' };
+  renderPods();
+  try {
+    const data = await api.get('/api/namespaces/' + enc(ns) + '/pods/' + enc(pod) + '/containers');
+    if (ns !== state.ns || !state.selected.has(pod)) { delete state.containers[pod]; renderPods(); return; }
+    const list = (data && Array.isArray(data.containers) ? data.containers : []).filter((c) => c && c.name);
+    if (!list.length) { state.containers[pod] = { status: 'error', list: [], choice: '', error: 'No containers were reported for this pod.' }; }
+    else state.containers[pod] = { status: 'ready', list, choice: defaultContainer(list), error: '' };
+  } catch (e) {
+    if (e.kind === 'auth') return;
+    state.containers[pod] = { status: 'error', list: [], choice: '', error: e.message };
+  }
+  renderPods(); updateActionStates();
+}
+function wantsContainers() { return state.type !== 'tcp'; }
+function togglePod(name, on) {
+  if (on) state.selected.add(name); else state.selected.delete(name);
+  if (on && wantsContainers()) loadContainers(name);
+  if (!on) delete state.containers[name];
+  refreshRouterFilter();
+  renderPods(); renderOptions(); updateActionStates();
+}
+
+/* ---------- router pods (TCP only; existing backend capability) ---------- */
+async function loadRouterPods() {
+  const my = ++seq.router;
+  state.routerStatus = { kind: 'loading', text: 'Loading router pods…' }; renderOptions();
+  try {
+    const data = await api.get('/api/namespaces/' + enc(ROUTER.namespace) + '/deployments/' + enc(ROUTER.deployment) + '/pods');
+    if (my !== seq.router) return;
+    const pods = Array.isArray(data) ? data : [];
+    if (!pods.length) {
+      state.form.tcp.includeRouter = false; state.routerPods = [];
+      state.routerStatus = { kind: 'warning', text: 'No router pods found in ' + ROUTER.namespace + '.' };
+    } else {
+      state.routerPods = pods; state.routerSelected = new Set(pods.filter((p) => p.selectable !== false).map((p) => p.name));
+      state.routerStatus = { kind: 'success', text: plural(pods.length, 'router pod') + ' found.' };
+      refreshRouterFilter();
+    }
+  } catch (e) {
+    if (my !== seq.router || e.kind === 'auth') return;
+    state.form.tcp.includeRouter = false; state.routerPods = [];
+    state.routerStatus = { kind: 'error', text: 'Unable to list router pods — ' + (e.status === 403 ? 'insufficient permissions.' : e.message) };
+  }
+  renderPods(); renderOptions(); updateActionStates();
+}
+function refreshRouterFilter() {
+  const f = state.form.tcp;
+  if (!f.includeRouter || !f.routerFilterAuto) return;
+  const ips = state.pods.filter((p) => state.selected.has(p.name) && p.pod_ip).map((p) => 'host ' + p.pod_ip);
+  f.routerFilter = ips.join(' or ');
+}
+
+/* =====================================================================================================
+   10. COLLECT VIEW: layout
+   ===================================================================================================== */
+function buildCollectView() {
+  const root = $('view-collect');
+  ui.conn = {}; ui.target = {};
+
+  // --- connection card
+  const clusterSelect = selectEl([], '', (v) => onClusterChange(v), { id: 'cluster-select', 'aria-label': 'Cluster' });
+  const connectBtn = h('button', { type: 'button', id: 'connect-btn', class: btnClass('primary') + ' w-full md:w-auto', on: { click: () => openConnectModal() } }, 'Connect');
+  ui.conn.clusterSelect = clusterSelect; ui.conn.connectBtn = connectBtn;
+  ui.conn.alert = h('div', { class: 'mt-4 hidden' });
+  ui.conn.banner = h('div', { class: 'mt-4' });
+  ui.conn.loaded = false;
+
+  root.appendChild(h('div', { class: 'mb-5' },
+    h('h2', { class: 'text-xl font-semibold text-slate-900' }, 'Collect Dump'),
+    h('p', { class: 'text-sm text-slate-500' }, 'Choose a target and a diagnostic. Everything runs with your own OpenShift permissions and is re-validated on the server.')));
+  root.appendChild(h('div', { class: C.card + ' mb-5' },
+    h('div', { class: C.cardBody },
+      h('div', { class: 'grid items-center gap-4 md:grid-cols-[1fr_auto]' },
+        field('Cluster', clusterSelect, { forId: 'cluster-select', hint: 'Clusters configured on the backend' }),
+        h('div', null, connectBtn)),
+      ui.conn.alert, ui.conn.banner)));
+
+  // --- target / request card
+  const T = ui.target;
+  T.typeSelect = selectEl(TYPES.map((t) => ({ value: t.id, label: t.label })), state.type, onTypeChange, { id: 'type-select', 'aria-label': 'Dump type' });
+  T.nsSelect = selectEl([], '', (v) => onNamespaceChange(v), { id: 'ns-select', 'aria-label': 'Namespace' });
+  T.depSelect = selectEl([], '', (v) => onDeploymentChange(v), { id: 'dep-select', 'aria-label': 'Deployment' });
+  T.nsStatus = h('div', { class: 'mt-1' });
+  T.depStatus = h('div', { class: 'mt-1' });
+  T.podCount = h('span', { class: 'text-xs text-slate-500' });
+  T.podsBox = h('div', { class: 'overflow-x-auto rounded-lg border border-slate-200' });
+  T.optionsBox = h('div', { class: 'mt-5' });
+  T.formAlert = h('div', { class: 'mt-4 hidden' });
+  T.collectBtn = h('button', { type: 'button', id: 'collect-btn', class: btnClass('primary'), on: { click: () => collect() } }, 'Collect Dump');
+  T.resetBtn = h('button', { type: 'button', id: 'reset-btn', class: btnClass('secondary'), on: { click: resetForm } }, 'Reset Form');
+  T.body = h('div', { class: C.cardBody },
+    h('div', { class: 'grid gap-4 md:grid-cols-3' },
+      field('Dump type', T.typeSelect, { forId: 'type-select' }),
+      h('div', null, field('Namespace', T.nsSelect, { forId: 'ns-select', required: true }), T.nsStatus),
+      h('div', null, field('Deployment', T.depSelect, { forId: 'dep-select', required: true }), T.depStatus)),
+    h('div', { class: 'mt-5' },
+      h('div', { class: 'mb-2 flex items-center justify-between' }, h('h3', { class: C.h3 }, 'Pods'), T.podCount),
+      T.podsBox),
+    T.optionsBox, T.formAlert,
+    h('div', { class: 'mt-6 flex flex-wrap items-center gap-3 border-t border-slate-100 pt-5' }, T.collectBtn, T.resetBtn));
+  T.locked = h('div', { class: C.cardBody }, emptyState('Connect to a cluster to start collecting dumps',
+    'Select a cluster above, then connect with your OpenShift token. Collection is only available after you are authenticated.'));
+  root.appendChild(h('div', { class: C.card + ' mb-5' },
+    h('div', { class: C.cardHead }, h('h2', { class: C.h2 }, 'Collection request')),
+    T.body, T.locked));
+
+  // --- progress card (filled by renderProgress)
+  ui.progressCard = h('div', { class: C.card + ' hidden', id: 'progress-card' });
+  root.appendChild(ui.progressCard);
+}
+
+function renderTargetVisibility() {
+  toggle(ui.target.body, Session.connected);
+  toggle(ui.target.locked, !Session.connected);
+  renderTarget();
+}
+
+/* =====================================================================================================
+   11. COLLECT VIEW: target selectors, pods table, options
+   ===================================================================================================== */
+function renderTarget() {
+  const T = ui.target;
+  if (!T || !T.body) return;
+  fillSelect(T.typeSelect, TYPES.map((t) => ({ value: t.id, label: t.label })), state.type);
+
+  const nsOpts = [{ value: '', label: state.nsLoading ? 'Loading namespaces…' : state.namespaces.length ? 'Select a namespace…' : 'No namespaces available' }]
+    .concat(state.namespaces.map((n) => ({ value: n, label: n })));
+  fillSelect(T.nsSelect, nsOpts, state.ns);
+  T.nsSelect.disabled = state.nsLoading || !state.namespaces.length;
+  clear(T.nsStatus);
+  if (state.nsLoading) T.nsStatus.appendChild(loadingLine('Loading namespaces…'));
+  else if (state.nsError) T.nsStatus.appendChild(alertBox('error', state.nsError, h('button', { type: 'button', class: btnClass('secondary', true), on: { click: loadNamespaces } }, 'Retry')));
+  else if (Session.connected && !state.namespaces.length) T.nsStatus.appendChild(h('p', { class: 'text-xs text-amber-700' }, 'No namespaces are visible to your token. Check your permissions on this cluster.'));
+
+  const depOpts = [{ value: '', label: !state.ns ? 'Select a namespace first' : state.depLoading ? 'Loading deployments…' : state.deployments.length ? 'Select a deployment…' : 'No deployments in this namespace' }]
+    .concat(state.deployments.map((d) => ({ value: d.name, label: d.name + (d.replicas != null ? ' (' + (d.ready_replicas || 0) + '/' + d.replicas + ')' : '') })));
+  fillSelect(T.depSelect, depOpts, state.dep);
+  T.depSelect.disabled = !state.ns || state.depLoading || !state.deployments.length;
+  clear(T.depStatus);
+  if (state.depLoading) T.depStatus.appendChild(loadingLine('Loading deployments…'));
+  else if (state.depError) T.depStatus.appendChild(alertBox('error', state.depError, h('button', { type: 'button', class: btnClass('secondary', true), on: { click: () => onNamespaceChange(state.ns) } }, 'Retry')));
+
+  renderPods(); renderOptions(); renderFormAlert(); updateActionStates();
+}
+
+const POD_DOT = { Running: 'bg-green-500', Pending: 'bg-amber-500', Error: 'bg-red-500', Completed: 'bg-blue-500', Unknown: 'bg-slate-400' };
+function podRow(p, o) {
+  const sel = o.router ? state.routerSelected.has(p.name) : state.selected.has(p.name);
+  const selectable = p.selectable !== false;
+  const cb = h('input', { type: 'checkbox', checked: sel, disabled: !selectable, class: 'h-4 w-4 accent-red-700', 'aria-label': 'Select pod ' + p.name, data: { pod: p.name, router: o.router ? '1' : '' },
+    on: { change: (e) => (o.router ? toggleRouter(p.name, e.target.checked) : togglePod(p.name, e.target.checked)) } });
+  const cells = [
+    h('td', { class: C.td + ' w-10' }, cb),
+    h('td', { class: C.td + ' font-medium text-slate-900' }, h('span', { class: 'break-all' }, p.name), o.router ? h('span', { class: 'ml-2 rounded-full bg-blue-100 px-2 py-0.5 text-[10px] font-bold text-blue-800' }, 'ROUTER') : null),
+    h('td', { class: C.td }, h('span', { class: 'inline-flex items-center gap-1.5' }, h('span', { class: 'h-2 w-2 rounded-full ' + (POD_DOT[p.status] || 'bg-slate-400'), 'aria-hidden': 'true' }), p.status || 'Unknown')),
+    h('td', { class: C.td + ' text-slate-500' }, p.node_name || '—')
+  ];
+  if (o.ip) cells.push(h('td', { class: C.td + ' font-mono text-xs text-slate-500' }, p.pod_ip || '—'));
+  if (o.ctr) cells.push(h('td', { class: C.td + ' min-w-[11rem]' }, containerCell(p.name, sel)));
+  return h('tr', { class: sel ? 'bg-red-50/40' : '' }, cells);
+}
+function containerCell(pod, selected) {
+  if (!selected) return h('span', { class: 'text-xs text-slate-400' }, 'Select the pod first');
+  const c = state.containers[pod];
+  if (!c || c.status === 'loading') return h('span', { class: 'inline-flex items-center gap-2 text-xs text-slate-500' }, spinner('h-3 w-3'), 'Loading containers…');
+  if (c.status === 'error') return h('div', { class: 'text-xs text-red-600' }, c.error, ' ',
+    h('button', { type: 'button', class: C.link, on: { click: () => { delete state.containers[pod]; loadContainers(pod); } } }, 'Retry'));
+  const sel = selectEl(c.list.map((x) => ({ value: x.name, label: x.name + (x.running === false ? ' (not running)' : '') })), c.choice,
+    (v) => { c.choice = v; }, { 'aria-label': 'Container for ' + pod, class: C.input + ' !py-1 !text-xs' });
+  return sel;
+}
+function toggleRouter(name, on) {
+  if (on) state.routerSelected.add(name); else state.routerSelected.delete(name);
+  renderPods(); updateActionStates();
+}
+function setAllPods(on) {
+  state.pods.filter((p) => p.selectable !== false).forEach((p) => {
+    if (on) { state.selected.add(p.name); if (wantsContainers()) loadContainers(p.name); }
+    else { state.selected.delete(p.name); delete state.containers[p.name]; }
+  });
+  refreshRouterFilter(); renderPods(); renderOptions(); updateActionStates();
+}
+function renderPods() {
+  const T = ui.target;
+  if (!T || !T.podsBox) return;
+  const box = clear(T.podsBox);
+  const nSel = state.selected.size + (state.type === 'tcp' && state.form.tcp.includeRouter ? state.routerSelected.size : 0);
+  T.podCount.textContent = state.pods.length ? plural(nSel, 'pod') + ' selected' : '';
+  if (!state.dep) { box.appendChild(emptyState('No deployment selected', 'Choose a namespace and a deployment to list its pods.')); return; }
+  if (state.podsLoading) { box.appendChild(h('div', { class: 'px-4' }, loadingLine('Loading pods…'))); return; }
+  if (state.podsError) {
+    box.appendChild(h('div', { class: 'p-3' }, alertBox('error', state.podsError, h('button', { type: 'button', class: btnClass('secondary', true), on: { click: loadPods } }, 'Retry'))));
+    return;
+  }
+  if (!state.pods.length) { box.appendChild(emptyState('No pods found', 'This deployment currently has no pods.')); return; }
+  const tcp = state.type === 'tcp';
+  const selectable = state.pods.filter((p) => p.selectable !== false);
+  const all = h('input', { type: 'checkbox', class: 'h-4 w-4 accent-red-700', 'aria-label': 'Select all pods', checked: selectable.length > 0 && selectable.every((p) => state.selected.has(p.name)), disabled: !selectable.length,
+    on: { change: (e) => setAllPods(e.target.checked) } });
+  const head = [h('th', { class: C.th + ' w-10' }, all), h('th', { class: C.th }, 'Pod'), h('th', { class: C.th }, 'Status'), h('th', { class: C.th }, 'Node')];
+  if (tcp) head.push(h('th', { class: C.th }, 'Pod IP'));
+  else head.push(h('th', { class: C.th }, 'Container'));
+  const rows = state.pods.map((p) => podRow(p, { ip: tcp, ctr: !tcp }));
+  if (tcp && state.form.tcp.includeRouter) state.routerPods.forEach((p) => rows.push(podRow(p, { ip: true, ctr: false, router: true })));
+  box.appendChild(h('table', { class: 'w-full min-w-[34rem] border-collapse' }, h('thead', null, h('tr', null, head)), h('tbody', null, rows)));
+}
+
+/* ---------- dump-type specific options ---------- */
+function onTypeChange(t) {
+  if (t === state.type) return;
+  state.type = t;
+  state.form.heap.ack = false;                       // a safety acknowledgement never carries over
+  state.fieldErrors = {}; state.formError = null;
+  if (wantsContainers()) state.selected.forEach((p) => loadContainers(p));
+  renderPods(); renderOptions(); renderFormAlert(); updateActionStates();
+}
+function numberField(type, key, label, o) {
+  o = o || {};
+  const f = state.form[type], lim = (LIMITS[type] || {})[key] || [null, null];
+  const input = h('input', { id: 'f-' + type + '-' + key, type: 'number', class: C.input, value: f[key], min: lim[0] != null ? String(lim[0]) : null, max: lim[1] != null ? String(lim[1]) : null, step: '1', placeholder: o.placeholder || '' });
+  const wrap = field(label, input, { hint: o.hint, required: o.required, forId: input.id });
+  input.addEventListener('input', () => { f[key] = input.value; setErr(wrap, input, ''); delete state.fieldErrors[type + '.' + key]; if (type === 'tcp') updateTcpPreview(); });
+  ui.fields[type + '.' + key] = { wrap, input };
+  return wrap;
+}
+function readonlyField(label, value, hint) {
+  return field(label, h('input', { class: C.input, value, readOnly: true, disabled: true, 'aria-readonly': 'true' }), { hint });
+}
+function renderOptions() {
+  const T = ui.target;
+  if (!T || !T.optionsBox) return;
+  ui.fields = {};
+  const box = clear(T.optionsBox);
+  const t = state.type;
+  let main, advanced;
+
+  if (t === 'thread') {
+    main = h('div', { class: 'grid gap-4 md:grid-cols-3' },
+      numberField('thread', 'count', 'Number of dumps', { required: true, hint: '1–10 dumps are taken from each selected pod.' }));
+    advanced = h('div', { class: 'grid gap-4 md:grid-cols-3' },
+      numberField('thread', 'intervalSec', 'Collection interval (seconds)', { hint: 'Wait between dumps (1–60).' }),
+      numberField('thread', 'maxSizeMb', 'Output file size limit (MB)', { hint: 'Total size of the text file (1–200).' }),
+      numberField('thread', 'timeoutSec', 'Job timeout (seconds)', { placeholder: 'Auto', hint: 'Optional (10–1800). Empty = backend default.' }));
+  } else if (t === 'heap') {
+    const ack = h('input', { id: 'f-heap-ack', type: 'checkbox', checked: state.form.heap.ack, class: 'mt-0.5 h-4 w-4 accent-red-700',
+      on: { change: (e) => { state.form.heap.ack = e.target.checked; setErr(ui.fields['heap.ack'].wrap, null, ''); delete state.fieldErrors['heap.ack']; } } });
+    const ackWrap = h('div', { class: 'mt-3' }, h('label', { class: 'flex cursor-pointer items-start gap-2 text-sm font-medium text-slate-800' }, ack,
+      h('span', null, 'I understand the risks associated with heap dump collection and authorize this operation.')), h('p', { class: 'mt-1 hidden text-xs text-red-600', role: 'alert' }));
+    ackWrap._err = ackWrap.children[1];
+    ui.fields['heap.ack'] = { wrap: ackWrap, input: ack };
+    main = h('div', null,
+      alertBox('warning', [h('strong', null, 'Heap dumps are risky. '),
+        'The JVM is paused while the dump is written (a long pause can fail liveness or readiness probes and restart the pod), a full garbage collection runs by default, the file can be several gigabytes and is written to the container\'s /tmp first, and it contains everything in memory — including passwords, tokens and personal data. Selected pods are dumped one at a time.']),
+      ackWrap);
+    const all = h('input', { id: 'f-heap-all', type: 'checkbox', checked: state.form.heap.allObjects, class: 'h-4 w-4 accent-red-700', on: { change: (e) => { state.form.heap.allObjects = e.target.checked; } } });
+    advanced = h('div', { class: 'grid gap-4 md:grid-cols-3' },
+      numberField('heap', 'maxSizeMb', 'Output file size limit (MB)', { hint: 'The dump is refused if it would be larger.' }),
+      numberField('heap', 'timeoutSec', 'Job timeout (seconds)', { placeholder: 'Auto', hint: 'Optional (60–7200). Empty = backend default.' }),
+      h('div', { class: 'flex items-end pb-2' }, h('label', { class: 'flex cursor-pointer items-start gap-2 text-sm text-slate-700' }, all,
+        h('span', null, 'Include unreachable objects ', h('span', { class: 'block text-xs text-slate-500' }, 'Larger file; skips the forced full GC.')))));
+  } else {
+    const f = state.form.tcp;
+    const filter = h('input', { id: 'f-tcp-filter', type: 'text', class: C.input, value: f.filter, placeholder: 'e.g. host 10.0.0.1, port 443, tcp and port 8080', spellcheck: 'false' });
+    filter.addEventListener('input', () => { f.filter = filter.value; updateTcpPreview(); });
+    ui.fields['tcp.filter'] = { wrap: field('', filter), input: filter };
+    const inc = h('input', { id: 'f-tcp-router', type: 'checkbox', checked: f.includeRouter, class: 'h-4 w-4 accent-red-700', on: { change: (e) => onIncludeRouter(e.target.checked) } });
+    const rs = state.routerStatus;
+    const rf = h('input', { id: 'f-tcp-routerfilter', type: 'text', class: C.input, value: f.routerFilter, placeholder: 'Auto-generated from selected pod IPs', spellcheck: 'false' });
+    rf.addEventListener('input', () => { f.routerFilter = rf.value; f.routerFilterAuto = false; updateTcpPreview(); });
+    main = h('div', null,
+      h('div', { class: 'grid gap-4 md:grid-cols-3' },
+        numberField('tcp', 'duration', 'Capture duration (seconds)', { required: true, hint: '1–3600.' }),
+        h('div', { class: 'md:col-span-2' }, field('Capture filter (BPF)', filter, { hint: 'Optional tcpdump filter expression applied to the selected pods.', forId: 'f-tcp-filter' }))),
+      h('div', { class: 'mt-4' },
+        h('label', { class: 'flex cursor-pointer items-center gap-2 text-sm font-medium text-slate-800' }, inc, 'Include router pods'),
+        h('p', { class: 'ml-6 text-xs text-slate-500' }, 'Also capture traffic on the OpenShift router pods (' + ROUTER.namespace + ').'),
+        rs ? h('p', { class: 'ml-6 mt-1 text-xs ' + (rs.kind === 'error' ? 'text-red-600' : rs.kind === 'warning' ? 'text-amber-700' : rs.kind === 'success' ? 'text-green-700' : 'text-slate-500') }, rs.text) : null,
+        f.includeRouter && state.routerPods.length ? h('div', { class: 'ml-6 mt-2' }, field('Router capture filter (BPF)', rf, { forId: 'f-tcp-routerfilter' })) : null));
+    ui.tcpPreview = h('div', { class: 'break-all rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-700' });
+    advanced = h('div', { class: 'grid gap-4 md:grid-cols-3' },
+      numberField('tcp', 'fileSizeMb', 'Output file size limit (MB per file)', { hint: '1–500. Capture files rotate at this size.' }),
+      numberField('tcp', 'rotation', 'Rotation (files)', { hint: '1–100 files kept.' }),
+      numberField('tcp', 'snaplen', 'Snaplen (bytes)', { hint: '0 = full packets (max 65535).' }),
+      readonlyField('Interface', 'any', 'Fixed by the backend.'),
+      h('div', { class: 'md:col-span-2' }, field('Command preview', ui.tcpPreview)));
+  }
+
+  const advBody = h('div', { class: 'mt-4 ' + (state.advancedOpen ? '' : 'hidden'), id: 'advanced-body' }, advanced);
+  const advBtn = h('button', { type: 'button', id: 'advanced-toggle', class: 'flex items-center gap-2 text-sm font-semibold text-slate-700 hover:text-slate-900', 'aria-expanded': state.advancedOpen ? 'true' : 'false', 'aria-controls': 'advanced-body' },
+    h('span', { 'aria-hidden': 'true' }, state.advancedOpen ? '▾' : '▸'), 'Advanced options');
+  advBtn.addEventListener('click', () => { state.advancedOpen = !state.advancedOpen; renderOptions(); });
+  box.appendChild(h('div', null, h('h3', { class: C.h3 + ' mb-3' }, TYPES.find((x) => x.id === t).label + ' settings'), main,
+    h('div', { class: 'mt-5 rounded-lg border border-slate-200 bg-slate-50/60 p-4' }, advBtn, advBody)));
+  if (t === 'tcp') updateTcpPreview();
+  applyFieldErrors();
+}
+function updateTcpPreview() {
+  if (!ui.tcpPreview) return;
+  const f = state.form.tcp;
+  const s = (v, d) => (String(v).trim() === '' ? d : String(v).trim());
+  ui.tcpPreview.textContent = 'nsenter -t PID -n -- tcpdump -i any -s ' + s(f.snaplen, '0') + ' -C ' + s(f.fileSizeMb, '20') + ' -W ' + s(f.rotation, '5') + ' -w /capture/capture.pcap' + (f.filter.trim() ? ' ' + f.filter.trim() : '');
+}
+function onIncludeRouter(on) {
+  const f = state.form.tcp;
+  f.includeRouter = on;
+  if (on) { f.routerFilterAuto = true; loadRouterPods(); }
+  else { seq.router++; state.routerPods = []; state.routerSelected = new Set(); state.routerStatus = null; f.routerFilter = ''; renderPods(); renderOptions(); updateActionStates(); }
+}
+
+/* =====================================================================================================
+   12. VALIDATION, COLLECT, RESET
+   ===================================================================================================== */
+function intOrNull(v) {
+  const s = String(v == null ? '' : v).trim();
+  if (s === '') return null;
+  return /^-?\d+$/.test(s) ? parseInt(s, 10) : NaN;
+}
+function orderedSelected() { return state.pods.filter((p) => state.selected.has(p.name)); }
+
+function localValidate() {
+  const problems = [];
+  const add = (field, message) => problems.push({ field, message });
+  if (!state.ns) add('ns', 'Select a namespace.');
+  else if (!state.dep) add('dep', 'Select a deployment.');
+  else if (!state.selected.size) add('pods', 'Select at least one pod.');
+  const t = state.type, f = state.form[t], lim = LIMITS[t];
+  Object.keys(lim).forEach((k) => {
+    const n = intOrNull(f[k]), [lo, hi] = lim[k];
+    if (n === null) return;
+    if (Number.isNaN(n)) add(t + '.' + k, 'Enter a whole number.');
+    else if ((lo != null && n < lo) || (hi != null && n > hi)) add(t + '.' + k, 'Must be between ' + lo + ' and ' + (hi != null ? hi : '…') + '.');
+  });
+  if (t === 'heap' && !f.ack) add('heap.ack', 'You must acknowledge the heap dump risks before collecting.');
+  if (t !== 'tcp') {
+    orderedSelected().forEach((p) => {
+      const c = state.containers[p.name];
+      if (!c || c.status === 'loading') add('pods', 'Containers for ' + p.name + ' are still loading.');
+      else if (c.status === 'error' || !c.choice) add('pods', 'No container is available for ' + p.name + '.');
+    });
+  }
+  return problems;
+}
+function showProblems(problems) {
+  state.fieldErrors = {};
+  const general = [];
+  problems.forEach((p) => { if (ui.fields[p.field]) state.fieldErrors[p.field] = p.message; else general.push(p.message); });
+  applyFieldErrors();
+  if (general.length) { state.formError = { kind: 'error', text: Array.from(new Set(general)).join(' ') }; }
+  else state.formError = null;
+  renderFormAlert();
+  const first = problems.find((p) => ui.fields[p.field]);
+  if (first && ui.fields[first.field].input && ui.fields[first.field].input.focus) ui.fields[first.field].input.focus();
+}
+function applyFieldErrors() {
+  Object.keys(ui.fields || {}).forEach((k) => { const e = ui.fields[k]; setErr(e.wrap, e.input, state.fieldErrors[k] || ''); });
+}
+function renderFormAlert() {
+  const box = clear(ui.target.formAlert);
+  if (state.formError) { box.appendChild(alertBox(state.formError.kind || 'error', state.formError.text)); show(box); } else hide(box);
+}
+function mapBackendError(msg) {
+  const t = state.type;
+  const rules = [[/count must/i, 'thread.count'], [/interval must/i, 'thread.intervalSec'], [/size limit/i, t + '.maxSizeMb'], [/timeout must/i, t + '.timeoutSec'],
+    [/acknowledge/i, 'heap.ack'], [/\bduration\b/i, 'tcp.duration']];
+  for (const [re, key] of rules) if (re.test(msg) && ui.fields[key]) return key;
+  return null;
+}
+function handleStartError(e) {
+  const key = mapBackendError(e.message);
+  if (key) { state.fieldErrors = { [key]: e.message }; applyFieldErrors(); state.formError = null; }
+  else state.formError = { kind: 'error', text: e.message };
+  renderFormAlert();
+  toast('error', e.message);
+}
+
+function setInt(obj, key, raw) { const n = intOrNull(raw); if (n !== null && !Number.isNaN(n)) obj[key] = n; }
+function podPayload(p) { return { name: p.name, node_name: p.node_name || '', pod_ip: p.pod_ip || '' }; }
+
+async function startDiag(type, confirm) {
+  const f = state.form[type], options = {};
+  if (type === 'thread') { setInt(options, 'count', f.count); setInt(options, 'interval_sec', f.intervalSec); setInt(options, 'max_size_mb', f.maxSizeMb); setInt(options, 'timeout_sec', f.timeoutSec); }
+  else { setInt(options, 'max_size_mb', f.maxSizeMb); setInt(options, 'timeout_sec', f.timeoutSec); if (f.allObjects) options.all_objects = true; options.acknowledged_risk = true; }
+  if (confirm) options.confirm_cluster = confirm;
+  const pods = orderedSelected().map((p) => ({ name: p.name, container: state.containers[p.name].choice }));
+  const body = { namespace: state.ns, deployment: state.dep, pods, options };
+  if (type === 'thread') body.type = 'thread';
+  const data = await api.post(type === 'heap' ? '/api/heapdump/start' : '/api/diagnostics/start', body, { timeoutMs: CONFIG.startTimeoutMs });
+  if (!data || !Array.isArray(data.jobs)) throw new ApiError('The backend returned an unexpected response to the start request.', 'parse');
+  const byPod = {}; pods.forEach((p) => { byPod[p.name] = p; });
+  return data.jobs.map((r) => {
+    const failed = !r.job_id;
+    return newJob({ type, cluster: Session.cluster, namespace: state.ns, deployment: state.dep, pod: r.pod, container: (byPod[r.pod] || {}).container || '',
+      backendId: r.job_id || '', rawStatus: failed ? 'error' : 'queued', error: failed ? (r.error || 'The backend did not start this collection.') : '', requestedBy: Session.username,
+      notified: failed, finishedAt: failed ? Date.now() : null, durationSec: failed ? 0 : null });
+  });
+}
+
+
+async function startTcp() {
+  const f = state.form.tcp, config = {};
+  setInt(config, 'duration', f.duration); setInt(config, 'file_size', f.fileSizeMb); setInt(config, 'rotation', f.rotation); setInt(config, 'snaplen', f.snaplen);
+  config.filter = f.filter.trim();
+  const routers = f.includeRouter ? state.routerPods.filter((p) => state.routerSelected.has(p.name)) : [];
+  if (routers.length) config.router_filter = f.routerFilter.trim();
+  const body = { namespace: state.ns, deployment: state.dep, pods: orderedSelected().map(podPayload), config };
+  if (routers.length) body.router_pods = routers.map(podPayload);
+  const data = await api.post('/api/captures/start', body, { timeoutMs: CONFIG.startTimeoutMs });
+  if (!data || typeof data.capture_id !== 'string' || !Array.isArray(data.pods)) throw new ApiError('The backend returned an unexpected response to the start request.', 'parse');
+  const routerNames = new Set(routers.map((p) => p.name));
+  return data.pods.map((r) => {
+    const router = routerNames.has(r.target_pod), failed = r.status === 'error' || r.status === 'stopped';
+    return newJob({ type: 'tcp', cluster: Session.cluster, namespace: router ? ROUTER.namespace : state.ns, deployment: router ? ROUTER.deployment : state.dep, pod: r.target_pod, container: '',
+      backendId: data.capture_id, podKey: r.target_pod, capturePod: r.capture_pod || '', rawStatus: r.status || 'in_progress', error: r.error || '', isRouter: router, requestedBy: Session.username,
+      notified: failed, finishedAt: failed ? Date.now() : null, durationSec: failed ? 0 : null });
+  });
+}
+
+function promptProductionConfirm() {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v) => { if (!done) { done = true; resolve(v); } };
+    const name = Session.cluster;
+    const input = h('input', { type: 'text', class: C.input, id: uid('prod'), autocomplete: 'off', spellcheck: 'false', placeholder: name });
+    const err = h('p', { class: 'mt-1 hidden text-xs text-red-600', role: 'alert' });
+    const go = h('button', { type: 'button', class: btnClass('primary') }, 'Confirm and collect');
+    const cancel = h('button', { type: 'button', class: btnClass('secondary') }, 'Cancel');
+    const m = openModal({
+      title: 'Production cluster confirmation', onClose: () => finish(null), focus: () => input,
+      body: h('div', { class: 'space-y-3' },
+        alertBox('warning', [h('strong', null, name), ' is a production cluster. Type its exact name to confirm this collection.']),
+        h('div', null, h('label', { class: C.label, htmlFor: input.id }, 'Cluster name'), input, err)),
+      actions: [cancel, go]
+    });
+    const submit = () => {
+      if (input.value.trim() !== name) { err.textContent = 'Type the cluster name exactly: ' + name; show(err); input.focus(); return; }
+      finish(input.value.trim()); m.close('ok');
+    };
+    go.addEventListener('click', submit); cancel.addEventListener('click', () => m.close('cancel'));
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
+  });
+}
+
+async function collect(confirm) {
+  if (state.busy) return;
+  if (!Session.connected) { toast('warning', 'Connect to a cluster first.'); return; }
+  state.formError = null; state.fieldErrors = {}; applyFieldErrors(); renderFormAlert();
+  const problems = localValidate();
+  if (problems.length) { showProblems(problems); toast('error', 'Fix the highlighted fields before collecting.'); return; }
+  state.busy = true; updateActionStates();
+  setKids(ui.target.collectBtn, [spinner('h-4 w-4'), 'Starting…']);
+  let needConfirm = false;
+  try {
+    const type = state.type;
+    const jobs = type === 'tcp' ? await startTcp() : await startDiag(type, confirm);
+    state.batch = jobs.map((j) => j.id);
+    const failed = jobs.filter((j) => !isActive(j) && statusInfo(j).key === 'failed').length;
+    toast(failed === jobs.length ? 'error' : failed ? 'warning' : 'success',
+      failed === jobs.length ? 'No collection could be started. See the details below.' : plural(jobs.length - failed, 'collection') + ' started' + (failed ? ', ' + failed + ' failed to start.' : '.'));
+    renderProgress(); updateChrome();
+    ensurePolling();
+    const card = ui.progressCard; if (card && card.scrollIntoView) card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  } catch (e) {
+    if (e.kind === 'auth') { /* session handler already informed the user */ }
+    else if (state.type !== 'tcp' && /production cluster/i.test(e.message)) needConfirm = true;
+    else handleStartError(e);
+  } finally {
+    state.busy = false;
+    setKids(ui.target.collectBtn, 'Collect Dump');
+    updateActionStates();
+  }
+  if (needConfirm) {
+    const typed = await promptProductionConfirm();
+    if (typed !== null) return collect(typed);
+  }
+}
+
+function resetForm() {
+  if (state.busy) return;
+  state.form = JSON.parse(JSON.stringify(DEFAULTS));
+  resetTarget(false);
+  renderTarget();
+  toast('info', 'The form was reset to the backend defaults.');
+}
+
+/* =====================================================================================================
+   13. COLLECTION PROGRESS (Collect Dumps tab)
+   ===================================================================================================== */
+function progressBar(j) {
+  if (statusInfo(j).key !== 'running') return null;
+  if (j.bytesTotal > 0) {                                      // real byte counts reported by the backend (heap transfer)
+    const pct = Math.max(0, Math.min(100, Math.round((j.bytesDone || 0) * 100 / j.bytesTotal)));
+    return h('div', { class: 'mt-1' },
+      h('div', { class: 'h-1.5 w-full overflow-hidden rounded bg-slate-200', role: 'progressbar', 'aria-valuenow': String(pct), 'aria-valuemin': '0', 'aria-valuemax': '100' },
+        h('div', { class: 'h-1.5 rounded bg-blue-600', style: 'width:' + pct + '%' })),
+      h('div', { class: 'mt-0.5 text-[11px] text-slate-500' }, (j.bytesDone > 0 ? fmtBytes(j.bytesDone) : '0 KB') + ' / ' + fmtBytes(j.bytesTotal)));
+  }
+  return h('div', { class: 'aro-indeterminate mt-1 h-1.5 w-full overflow-hidden rounded bg-slate-200', 'aria-hidden': 'true' }, h('span', { class: 'h-1.5 rounded bg-blue-600' }));
+}
+function resultCell(j) {
+  const k = statusInfo(j).key;
+  const parts = [];
+  if (k === 'completed') {
+    parts.push(h('div', { class: 'break-all text-slate-800' }, j.fileName || (j.type === 'tcp' ? 'Capture files (zip)' : 'Completed')));
+    if (j.sizeBytes) parts.push(h('div', { class: 'text-xs text-slate-500' }, fmtBytes(j.sizeBytes)));
+  } else if (k === 'failed') {
+    parts.push(h('div', { class: 'text-red-700' }, clip(j.error || statusInfo(j).label, 110)));
+  } else if (j.stage) parts.push(h('div', { class: 'text-slate-600' }, j.stage));
+  if (j.warning) parts.push(h('div', { class: 'mt-1 rounded bg-amber-50 px-2 py-1 text-xs text-amber-800' }, clip(j.warning, 140)));
+  if (j.gone && k === 'completed') parts.push(h('div', { class: 'text-xs text-amber-700' }, 'No longer listed by the backend.'));
+  return parts.length ? parts : '—';
+}
+function rowActions(j) {
+  const out = [];
+  if (j.downloadable) out.push(h('button', { type: 'button', class: btnClass('secondary', true), data: { action: 'download' }, on: { click: () => downloadJob(j) } }, 'Download'));
+  if (isCancellable(j) && Session.connected && Session.cluster === j.cluster) out.push(h('button', { type: 'button', class: btnClass('danger', true), data: { action: 'cancel' }, on: { click: () => cancelJobs([j]) } }, 'Cancel'));
+  if (j.type === 'tcp' && statusInfo(j).key === 'failed' && !j.gone && Session.connected && Session.cluster === j.cluster && j.rawStatus !== 'stopped')
+    out.push(h('button', { type: 'button', class: btnClass('secondary', true), data: { action: 'retry' }, on: { click: () => retryJob(j) } }, 'Retry'));
+  if (j.error || j.warning) out.push(h('button', { type: 'button', class: C.link, data: { action: 'details' }, on: { click: () => openDetails(j) } }, 'Details'));
+  return out.length ? h('div', { class: 'flex flex-wrap items-center gap-1.5' }, out) : '—';
+}
+function renderProgress() {
+  const card = ui.progressCard;
+  if (!card) return;
+  const jobs = batchJobs();
+  if (!jobs.length) { hide(card); return; }
+  show(card); clear(card);
+  const uniq = (f) => Array.from(new Set(jobs.map(f)));
+  const counts = { running: 0, completed: 0, failed: 0, cancelled: 0, pending: 0 };
+  jobs.forEach((j) => { counts[statusInfo(j).key]++; });
+  const meta = [['Cluster', uniq((j) => j.cluster).join(', ')], ['Dump type', uniq((j) => TYPE_LABEL[j.type]).join(', ')], ['Namespace', uniq((j) => j.namespace).join(', ')]];
+  const rows = jobs.map((j) => h('tr', { data: { job: j.id } },
+    h('td', { class: C.td + ' font-mono text-xs', title: j.backendId }, shortId(j.backendId)),
+    h('td', { class: C.td }, h('div', { class: 'break-all font-medium text-slate-900' }, j.pod, j.isRouter ? h('span', { class: 'ml-2 rounded-full bg-blue-100 px-2 py-0.5 text-[10px] font-bold text-blue-800' }, 'ROUTER') : null),
+      j.container ? h('div', { class: 'text-xs text-slate-500' }, j.container) : null),
+    h('td', { class: C.td }, TYPE_LABEL[j.type]),
+    h('td', { class: C.td + ' min-w-[9rem]' }, statusBadge(j), j.stage && isActive(j) ? h('div', { class: 'mt-1 text-xs text-slate-500' }, j.stage) : null, progressBar(j)),
+    h('td', { class: C.td + ' whitespace-nowrap' }, fmtDate(j.startedAt)),
+    h('td', { class: C.td + ' whitespace-nowrap' }, fmtDuration(jobDuration(j))),
+    h('td', { class: C.td + ' min-w-[10rem]' }, resultCell(j)),
+    h('td', { class: C.td }, rowActions(j))));
+  ui.cancelBtn = h('button', { type: 'button', id: 'cancel-btn', class: btnClass('danger'), on: { click: () => cancelJobs(batchJobs()) } }, 'Cancel Collection');
+  ui.downloadBtn = h('button', { type: 'button', id: 'download-btn', class: btnClass('secondary'), on: { click: () => downloadMany(batchJobs()) } }, 'Download Result');
+  card.appendChild(h('div', { class: C.cardHead },
+    h('div', null, h('h2', { class: C.h2 }, 'Collection progress'),
+      h('p', { class: 'mt-0.5 text-xs text-slate-500' }, meta.map((m, i) => [i ? '  ·  ' : '', m[0] + ': ', h('span', { class: 'font-medium text-slate-700' }, m[1])]))),
+    h('div', { class: 'flex flex-wrap items-center gap-2 text-xs' },
+      ['running', 'pending', 'completed', 'failed', 'cancelled'].filter((k) => counts[k]).map((k) => h('span', { class: 'rounded-full px-2.5 py-0.5 font-semibold ring-1 ring-inset ' + BADGE[k] }, counts[k] + ' ' + k)))));
+  card.appendChild(h('div', { class: 'overflow-x-auto' }, h('table', { class: 'w-full min-w-[52rem] border-collapse', id: 'progress-table' },
+    h('thead', null, h('tr', null, ['Job ID', 'Pod', 'Type', 'Status', 'Started', 'Duration', 'Result', 'Actions'].map((x) => h('th', { class: C.th }, x)))), h('tbody', null, rows))));
+  card.appendChild(h('div', { class: 'flex flex-wrap items-center gap-3 border-t border-slate-100 px-5 py-4' }, ui.cancelBtn, ui.downloadBtn,
+    h('span', { class: 'text-xs text-slate-500' }, 'Status updates automatically while a collection is running.')));
+  updateActionStates();
+}
+function updateActionStates() {
+  const T = ui.target;
+  if (T && T.collectBtn) {
+    T.collectBtn.disabled = state.busy || !Session.connected;
+    T.resetBtn.disabled = state.busy;
+  }
+  const jobs = batchJobs();
+  if (ui.cancelBtn) ui.cancelBtn.disabled = !(Session.connected && jobs.some((j) => isCancellable(j) && j.cluster === Session.cluster));
+  if (ui.downloadBtn) ui.downloadBtn.disabled = !(Session.connected && jobs.some((j) => j.downloadable && j.cluster === Session.cluster));
+}
+function openDetails(j) {
+  const st = statusInfo(j);
+  const rows = [['Job ID', j.backendId || '—'], ['Status', st.label + (j.rawStatus ? ' (' + j.rawStatus + ')' : '')], ['Type', TYPE_LABEL[j.type] + ' dump'],
+    ['Cluster', j.cluster || '—'], ['Namespace', j.namespace || '—'], ['Pod', j.pod + (j.container ? ' / ' + j.container : '')],
+    ['Requested by', j.requestedBy || '—'], ['Started', fmtDate(j.startedAt)], ['Duration', fmtDuration(jobDuration(j))]];
+  const m = openModal({
+    title: 'Collection details', subtitle: j.pod, wide: true,
+    body: h('div', { class: 'space-y-4' },
+      h('dl', { class: 'grid gap-x-6 gap-y-1 sm:grid-cols-2' }, rows.map((r) => h('div', { class: 'flex gap-2' }, h('dt', { class: 'w-28 shrink-0 text-xs font-semibold uppercase text-slate-500' }, r[0]), h('dd', { class: 'break-all text-slate-800' }, r[1])))),
+      j.error ? h('div', null, h('div', { class: C.label }, 'Failure details'), h('pre', { class: 'max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-900', id: 'details-error' }, scrub(j.error))) : null,
+      j.warning ? h('div', null, h('div', { class: C.label }, 'Notes'), h('pre', { class: 'max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900' }, scrub(j.warning))) : null),
+    actions: [h('button', { type: 'button', class: btnClass('secondary'), on: { click: () => m.close('ok') } }, 'Close')]
+  });
+}
+
+/* =====================================================================================================
+   14. HISTORY TAB
+   The history comes from the backend (GET /api/history): every collection the signed-in user started on the
+   connected cluster. It is stored on the server, survives backend restarts and is kept for a retention period
+   (shown on screen). Search, filters, sorting and paging are done by the backend, so they cover the whole history,
+   not only the rows on screen. Nothing is stored in the browser.
+   ===================================================================================================== */
+const STATUS_FILTERS = [['', 'All statuses'], ['pending', 'Pending'], ['running', 'Running'], ['completed', 'Completed'], ['failed', 'Failed'], ['cancelled', 'Cancelled']];
+const TYPE_FILTERS = [['', 'All dump types'], ['thread', 'Thread dump'], ['heap', 'Heap dump'], ['tcp', 'TCP dump']];
+const HIST_SORT = { id: 'job_id', startedAt: 'started_at', cluster: 'cluster', namespace: 'namespace', pod: 'pod', container: 'container', type: 'type', requestedBy: 'requested_by', duration: 'duration', status: 'status', size: 'size' };
+let histSeq = 0, histTimer = null, histSearchTimer = null;
+
+function histQueryString() {
+  const H = state.history, q = [];
+  if (H.search.trim()) q.push('search=' + enc(H.search.trim()));
+  if (H.type) q.push('type=' + enc(H.type));
+  if (H.status) q.push('status=' + enc(H.status));
+  q.push('sort=' + enc(HIST_SORT[H.sortKey] || 'started_at'), 'dir=' + (H.sortDir === 'asc' ? 'asc' : 'desc'), 'page=' + H.page, 'page_size=' + H.pageSize);
+  return q.join('&');
+}
+function histActive(data) { return !!(data && data.items.some((it) => it.status_group === 'pending' || it.status_group === 'running')); }
+
+async function loadHistory(o) {
+  const H = state.history;
+  if (!Session.connected) { renderHistory(); return; }
+  const my = ++histSeq;
+  clearTimeout(histTimer);
+  if (!(o && o.silent)) { H.loading = true; renderHistory(); }
+  H.error = null;
+  try {
+    const data = await api.get('/api/history?' + histQueryString());
+    if (my !== histSeq) return;                               // a newer request is already on its way
+    if (!data || !Array.isArray(data.items)) throw new ApiError('The backend returned an unexpected history response.', 'parse');
+    H.data = data; H.loaded = true;
+    if (typeof data.page === 'number' && data.page !== H.page) H.page = data.page;
+    nudgeRunningCaptures(data);
+  } catch (e) {
+    if (my !== histSeq || e.kind === 'auth') return;          // (an expired session is handled centrally)
+    H.error = e.message;
+  }
+  H.loading = false;
+  renderHistory();
+  scheduleHistoryRefresh();
+}
+/* The backend only advances a TCP capture when somebody asks for its status. Ask for the ones listed as running, so they
+   finish and get extracted even if nobody is watching them on the Collect tab (the next refresh then shows the result). */
+function nudgeRunningCaptures(data) {
+  const ids = Array.from(new Set(data.items.filter((it) => it.type === 'tcp' && (it.status_group === 'running' || it.status_group === 'pending')).map((it) => it.job_id))).slice(0, 5);
+  ids.forEach((id) => { api.get('/api/captures/' + enc(id) + '/status').catch(() => { /* best effort: a 404 just means the backend no longer tracks it */ }); });
+}
+/* While the History tab is open and a listed collection is still running, refresh gently so it moves to Completed. */
+function scheduleHistoryRefresh() {
+  clearTimeout(histTimer);
+  if (state.tab !== 'history' || !Session.connected || !histActive(state.history.data)) return;
+  histTimer = setTimeout(() => { if (state.tab === 'history' && Session.connected) loadHistory({ silent: true }); }, CONFIG.historyRefreshMs);
+}
+function stopHistoryRefresh() { clearTimeout(histTimer); }
+function onHistoryShown() { if (Session.connected) loadHistory({ silent: state.history.loaded }); else renderHistory(); }
+function resetHistory() {
+  const H = state.history;
+  histSeq++; clearTimeout(histTimer); clearTimeout(histSearchTimer);
+  H.data = null; H.loaded = false; H.error = null; H.loading = false; H.page = 1;
+  if (ui.hist) renderHistory();
+}
+
+function buildHistoryView() {
+  const root = $('view-history');
+  const H = state.history, hv = ui.hist = {};
+  hv.search = h('input', { type: 'search', id: 'hist-search', class: C.input, placeholder: 'Search job ID, namespace or pod', 'aria-label': 'Search history', value: H.search });
+  hv.search.addEventListener('input', () => {                 // debounced: one request per pause in typing
+    clearTimeout(histSearchTimer);
+    histSearchTimer = setTimeout(() => { H.search = hv.search.value; H.page = 1; loadHistory(); }, 350);
+  });
+  hv.type = selectEl(TYPE_FILTERS.map((x) => ({ value: x[0], label: x[1] })), H.type, (v) => { H.type = v; H.page = 1; loadHistory(); }, { id: 'hist-type', 'aria-label': 'Dump type filter' });
+  hv.status = selectEl(STATUS_FILTERS.map((x) => ({ value: x[0], label: x[1] })), H.status, (v) => { H.status = v; H.page = 1; loadHistory(); }, { id: 'hist-status', 'aria-label': 'Status filter' });
+  hv.refresh = h('button', { type: 'button', id: 'hist-refresh', class: btnClass('secondary'), on: { click: () => loadHistory() } }, 'Refresh');
+  hv.note = h('div', { class: 'mb-4' });
+  hv.tableBox = h('div', { class: 'overflow-x-auto' });
+  hv.pager = h('div', { class: 'flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 px-5 py-3 text-sm text-slate-600' });
+  hv.filters = h('div', { class: 'grid gap-3 border-b border-slate-100 p-5 md:grid-cols-[2fr_1fr_1fr_auto]' }, hv.search, hv.type, hv.status, hv.refresh);
+  root.appendChild(h('div', { class: 'mb-5' }, h('h2', { class: 'text-xl font-semibold text-slate-900' }, 'Collection History'), h('p', { class: 'text-sm text-slate-500' }, 'View, search, and download previous dump collection jobs.')));
+  root.appendChild(hv.note);
+  root.appendChild(h('div', { class: C.card }, hv.filters, hv.tableBox, hv.pager));
+}
+function clearHistoryFilters() {
+  const H = state.history, hv = ui.hist;
+  H.search = ''; H.type = ''; H.status = ''; H.page = 1;
+  hv.search.value = ''; hv.type.value = ''; hv.status.value = '';
+  loadHistory();
+}
+
+function renderHistory() {
+  if (!ui.hist) buildHistoryView();
+  const hv = ui.hist, H = state.history, d = H.data;
+  const connected = Session.connected;
+  hv.search.disabled = hv.type.disabled = hv.status.disabled = !connected;
+  hv.refresh.disabled = !connected || H.loading;
+  setKids(hv.refresh, H.loading ? [spinner('h-4 w-4'), 'Refreshing…'] : 'Refresh');
+
+  clear(hv.note);
+  if (connected && d) {
+    hv.note.appendChild(alertBox('info', ['Showing the collections you started on ', h('strong', null, Session.cluster), '. They are stored on the server, visible only to you, and kept for ',
+      plural(d.retention_days || 0, 'day'), '. A result file can be removed earlier by its own retention setting; the row then shows "File expired".']));
+  }
+  clear(hv.tableBox); clear(hv.pager);
+
+  if (!connected) {
+    hv.tableBox.appendChild(emptyState('Connect to a cluster to see its history',
+      'History is kept per cluster and is only shown to the user who started each collection, so you need to be connected first.',
+      h('button', { type: 'button', class: btnClass('primary'), on: { click: () => switchTab('collect') } }, 'Go to Collect Dumps')));
+    return;
+  }
+  if (H.error) {
+    hv.tableBox.appendChild(h('div', { class: 'p-5' }, alertBox('error', 'Could not load the history: ' + H.error,
+      h('button', { type: 'button', class: btnClass('secondary', true), on: { click: () => loadHistory() } }, 'Retry'))));
+    if (!d) return;
+  }
+  if (!d) { if (H.loading || !H.error) hv.tableBox.appendChild(h('div', { class: 'px-5 py-6' }, loadingLine('Loading history…'))); return; }
+  if (H.loading) hv.tableBox.appendChild(h('div', { class: 'px-5 pt-4' }, loadingLine('Loading history…')));
+
+  const filtered = !!(H.search.trim() || H.type || H.status);
+  if (!d.items.length) {
+    hv.tableBox.appendChild(filtered
+      ? emptyState('No collections match your filters', 'Try a different search term or clear the filters.', h('button', { type: 'button', id: 'hist-clear', class: btnClass('secondary'), on: { click: clearHistoryFilters } }, 'Clear filters'))
+      : emptyState('No collections yet', 'Collections you start from the Collect Dumps tab on ' + Session.cluster + ' appear here.',
+        h('button', { type: 'button', class: btnClass('primary'), on: { click: () => switchTab('collect') } }, 'Go to Collect Dumps')));
+    return;
+  }
+
+  const rows = d.items.map((it) => h('tr', { data: { job: it.job_id, pod: it.pod } },
+    h('td', { class: C.td + ' font-mono text-xs', title: it.job_id }, shortId(it.job_id)),
+    h('td', { class: C.td + ' whitespace-nowrap' }, fmtDate(parseTime(it.started_at))),
+    h('td', { class: C.td }, it.cluster || '—'),
+    h('td', { class: C.td }, it.namespace || '—'),
+    h('td', { class: C.td + ' break-all' }, it.pod, it.is_router ? h('span', { class: 'ml-2 rounded-full bg-blue-100 px-2 py-0.5 text-[10px] font-bold text-blue-800' }, 'ROUTER') : null),
+    h('td', { class: C.td }, it.container || '—'),
+    h('td', { class: C.td }, TYPE_LABEL[it.type] || it.type),
+    h('td', { class: C.td }, it.requested_by || '—'),
+    h('td', { class: C.td + ' whitespace-nowrap' }, fmtDuration(it.duration_seconds)),
+    h('td', { class: C.td }, statusBadge(histJob(it))),
+    h('td', { class: C.td + ' whitespace-nowrap' }, it.size_bytes ? fmtBytes(it.size_bytes) : '—'),
+    h('td', { class: C.td }, it.downloadable
+      ? h('button', { type: 'button', class: btnClass('secondary', true), data: { action: 'download' }, on: { click: () => downloadHistoryItem(it) } }, 'Download')
+      : it.file_expired ? h('span', { class: 'text-xs text-slate-500', title: 'The result file was removed when its retention period ended.' }, 'File expired') : '—'),
+    h('td', { class: C.td + ' min-w-[10rem]' }, it.error || it.warning
+      ? h('div', null, h('div', { class: 'text-xs ' + (it.error ? 'text-red-700' : 'text-amber-800') }, clip(it.error || it.warning, 80)), h('button', { type: 'button', class: C.link, data: { action: 'details' }, on: { click: () => openDetails(histJob(it)) } }, 'View details'))
+      : (it.file_expired ? h('span', { class: 'text-xs text-slate-500' }, 'Result file removed after its retention period.') : '—'))));
+  hv.tableBox.appendChild(h('table', { class: 'w-full min-w-[78rem] border-collapse', id: 'history-table' },
+    h('thead', null, h('tr', null, sortHeader('Job ID', 'id'), sortHeader('Date / Time', 'startedAt'), sortHeader('Cluster', 'cluster'), sortHeader('Namespace', 'namespace'), sortHeader('Pod', 'pod'), sortHeader('Container', 'container'),
+      sortHeader('Type', 'type'), sortHeader('Requested By', 'requestedBy'), sortHeader('Duration', 'duration'), sortHeader('Status', 'status'), sortHeader('File Size', 'size'),
+      h('th', { class: C.th }, 'Download'), h('th', { class: C.th }, 'Failure Details / Notes'))),
+    h('tbody', null, rows)));
+
+  const start = (d.page - 1) * d.page_size;
+  const sizeSel = selectEl([10, 25, 50].map((n) => ({ value: String(n), label: n + ' per page' })), String(H.pageSize), (v) => { H.pageSize = parseInt(v, 10); H.page = 1; loadHistory(); }, { 'aria-label': 'Rows per page', class: C.input + ' !w-auto !py-1' });
+  hv.pager.appendChild(h('span', { id: 'hist-count' }, 'Showing ' + (start + 1) + '–' + (start + d.items.length) + ' of ' + d.total));
+  hv.pager.appendChild(h('div', { class: 'flex items-center gap-2' }, sizeSel,
+    h('button', { type: 'button', id: 'hist-prev', class: btnClass('secondary', true), disabled: d.page <= 1 || H.loading, on: { click: () => { H.page = d.page - 1; loadHistory(); } } }, 'Previous'),
+    h('span', { class: 'text-xs' }, 'Page ' + d.page + ' of ' + d.pages),
+    h('button', { type: 'button', id: 'hist-next', class: btnClass('secondary', true), disabled: d.page >= d.pages || H.loading, on: { click: () => { H.page = d.page + 1; loadHistory(); } } }, 'Next')));
+}
+function sortHeader(label, key) {
+  const H = state.history, on = H.sortKey === key;
+  return h('th', { class: C.th, 'aria-sort': on ? (H.sortDir === 'asc' ? 'ascending' : 'descending') : 'none' },
+    h('button', { type: 'button', class: 'flex items-center gap-1 uppercase tracking-wide hover:text-slate-800', data: { sort: key },
+      on: { click: () => { if (H.sortKey === key) H.sortDir = H.sortDir === 'asc' ? 'desc' : 'asc'; else { H.sortKey = key; H.sortDir = key === 'startedAt' ? 'desc' : 'asc'; } H.page = 1; loadHistory(); } } },
+      label, h('span', { 'aria-hidden': 'true', class: 'text-[10px]' }, on ? (H.sortDir === 'asc' ? '▲' : '▼') : '')));
+}
+
+/* A history row looks like a live job to statusBadge() and openDetails(). */
+function histJob(it) {
+  return { type: it.type, rawStatus: it.status, extraction: it.extraction_status || '', cancelRequested: false, backendId: it.job_id, cluster: it.cluster, namespace: it.namespace,
+    pod: it.pod, container: it.container || '', requestedBy: it.requested_by, startedAt: parseTime(it.started_at), durationSec: it.duration_seconds, serverElapsed: null,
+    error: it.error || '', warning: it.warning || '', podKey: it.pod, downloadable: !!it.downloadable, fileName: it.file_name || '' };
+}
+/* TCP captures use the existing capture download endpoint; thread and heap results use the history ticket, which keeps
+   working after a backend restart (the in-memory job behind the ordinary download link is gone by then). */
+async function downloadHistoryItem(it) {
+  if (it.type === 'tcp') { await downloadJob(histJob(it)); return; }
+  try {
+    const data = await api.post('/api/history/' + enc(it.job_id) + '/ticket');
+    if (!data || typeof data.url !== 'string' || !/^\/(?!\/)/.test(data.url)) throw new ApiError('The backend did not return a valid download link.', 'parse');
+    triggerBrowserDownload(CONFIG.apiBase + data.url, null);
+    toast('success', 'Download started' + (it.file_name ? ': ' + it.file_name : '') + '.');
+  } catch (e) {
+    if (e.kind === 'auth') return;
+    toast('error', 'Download failed: ' + e.message);
+    if (e.status === 409) loadHistory({ silent: true });      // the file expired since the list was loaded
+  }
+}
+
+/* =====================================================================================================
+   15. START-UP
+   ===================================================================================================== */
+function init() {
+  ui.fields = {};
+  renderTabs(); renderChip();
+  buildCollectView();
+  renderTargetVisibility();
+  renderConnection();
+  renderHistory();
+  loadClusters();
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && modals.length) { e.preventDefault(); closeTopModal(); return; }
+    if (e.key === 'Tab' && modals.length) {
+      const top = modals[modals.length - 1].panel;
+      const f = top.querySelectorAll ? Array.prototype.filter.call(top.querySelectorAll('button, input, select, textarea, a[href]'), (x) => !x.disabled) : [];
+      if (!f.length) return;
+      const first = f[0], last = f[f.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    }
+  });
+  window.addEventListener('beforeunload', (e) => { if (state.jobs.some(isActive)) { e.preventDefault(); e.returnValue = ''; } });
+  setTimeout(() => {                                             // Tailwind Play CDN blocked?
+    if (typeof tailwind === 'undefined') {
+      const w = $('style-warning');
+      w.textContent = 'The styling library (Tailwind CSS) could not be loaded from cdn.tailwindcss.com, so this page will look unstyled. Ask your network administrator to allow it, or host the Tailwind Play script locally and change the <script src> in the page head.';
+      w.classList.remove('hidden');
+    }
+  }, 2500);
+}
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init); else init();
+})();
+</script>
+</body>
+</html>
+
+

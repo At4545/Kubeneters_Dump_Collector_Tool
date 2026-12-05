@@ -1,0 +1,13 @@
+#@ load("@ytt:data", "data")
+
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: #@ data.values.backend.service_account
+  namespace: #@ data.values.namespace
+  labels:
+    app.kubernetes.io/name: app00046878-openshift-tcpdump
+    app.kubernetes.io/part-of: app00046878-openshift-tcpdump
+    app.kubernetes.io/component: backend
+
+

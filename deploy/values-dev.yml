@@ -1,0 +1,17 @@
+#@data/values
+---
+namespace: app00046878-openshift-platform
+cluster_name: arod01
+
+backend:
+  image: nexus.fyiblue.com:8082/paas-engineering/app00046878-openshift-tcpdump:latest
+
+capture:
+  image: nexus.fyiblue.com:8082/paas-engineering/app00046878-openshift-tcpdump-capture:latest
+
+clusters:
+  list:
+    - name: "arod01"
+      api_url: "https://api.arod01.dev.hcscint.net:6443"
+
+

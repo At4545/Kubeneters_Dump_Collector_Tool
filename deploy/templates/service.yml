@@ -1,0 +1,21 @@
+#@ load("@ytt:data", "data")
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: app00046878-openshift-tcpdump
+  namespace: #@ data.values.namespace
+  labels:
+    app.kubernetes.io/name: app00046878-openshift-tcpdump
+    app.kubernetes.io/part-of: app00046878-openshift-tcpdump
+    app.kubernetes.io/component: backend
+spec:
+  selector:
+    app.kubernetes.io/name: app00046878-openshift-tcpdump
+    app.kubernetes.io/component: backend
+  ports:
+    - port: 8080
+      targetPort: 8080
+      protocol: TCP
+
+

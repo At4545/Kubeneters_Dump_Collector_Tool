@@ -1,0 +1,34 @@
+#@ load("@ytt:data", "data")
+
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: #@ "tcpdump-capture-scc-" + data.values.namespace
+  labels:
+    app.kubernetes.io/name: app00046878-openshift-tcpdump
+    app.kubernetes.io/part-of: app00046878-openshift-tcpdump
+    app.kubernetes.io/component: capture
+rules:
+  - apiGroups: ["security.openshift.io"]
+    resources: ["securitycontextconstraints"]
+    resourceNames: ["privileged"]
+    verbs: ["use"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: #@ "tcpdump-capture-scc-binding-" + data.values.namespace
+  labels:
+    app.kubernetes.io/name: app00046878-openshift-tcpdump
+    app.kubernetes.io/part-of: app00046878-openshift-tcpdump
+    app.kubernetes.io/component: capture
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: #@ "tcpdump-capture-scc-" + data.values.namespace
+subjects:
+  - kind: ServiceAccount
+    name: #@ data.values.capture.service_account
+    namespace: #@ data.values.namespace
+
+

@@ -1,0 +1,50 @@
+#@data/values-schema
+---
+#! Required: target namespace for all resources
+namespace: ""
+#! Required: cluster identifier (used in Argo App naming)
+cluster_name: ""
+
+backend:
+  #! Required: backend container image reference
+  image: ""
+  #! Number of backend replicas
+  replicas: 1
+  #! ServiceAccount name for the backend
+  service_account: "openshift-tcpdump"
+  #! Backend container port
+  port: 8080
+
+capture:
+  #! Required: capture container image reference
+  image: ""
+  #! ServiceAccount name for capture pods
+  service_account: "tcpdump-capture-sa"
+  #! PVC storage size for capture files
+  storage_size: "5Gi"
+  #@schema/nullable
+  #! Storage class (empty = cluster default)
+  storage_class: ""
+
+clusters:
+  #@schema/type any=True
+  list: []
+
+route:
+  #! Whether to create an OpenShift Route
+  enabled: true
+  #@schema/nullable
+  #! Route hostname (empty = auto-generated)
+  hostname: ""
+
+argo:
+  #! Whether to create an Argo CD Application CR
+  enabled: false
+  #! Git repository URL for Argo CD source
+  repo_url: ""
+  #! Git branch/tag/commit for Argo CD
+  target_revision: "main"
+  #! Kubernetes API server URL for Argo CD destination
+  server: "https://kubernetes.default.svc"
+
+

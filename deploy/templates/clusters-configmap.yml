@@ -1,0 +1,14 @@
+#@ load("@ytt:data", "data")
+#@ load("@ytt:json", "json")
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openshift-tcpdump-clusters
+  namespace: #@ data.values.namespace
+  labels:
+    app.kubernetes.io/name: app00046878-openshift-tcpdump
+data:
+  clusters.json: #@ json.encode(data.values.clusters.list)
+
+

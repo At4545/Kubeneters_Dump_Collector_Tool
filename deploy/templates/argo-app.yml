@@ -1,0 +1,27 @@
+#@ load("@ytt:data", "data")
+
+#@ if data.values.argo.enabled:
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: #@ "app00046878-openshift-tcpdump-" + data.values.cluster_name
+  namespace: openshift-gitops
+  labels:
+    app.kubernetes.io/name: app00046878-openshift-tcpdump
+    app.kubernetes.io/part-of: app00046878-openshift-tcpdump
+spec:
+  project: default
+  source:
+    repoURL: #@ data.values.argo.repo_url
+    targetRevision: #@ data.values.argo.target_revision
+    path: deploy/
+  destination:
+    server: #@ data.values.argo.server
+    namespace: #@ data.values.namespace
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+#@ end
+
+
