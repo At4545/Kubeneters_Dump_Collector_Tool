@@ -4,16 +4,16 @@
 apiVersion: route.openshift.io/v1
 kind: Route
 metadata:
-  name: app00046878-openshift-tcpdump
+  name: <Namespace-Name>
   namespace: #@ data.values.namespace
   labels:
-    app.kubernetes.io/name: app00046878-openshift-tcpdump
-    app.kubernetes.io/part-of: app00046878-openshift-tcpdump
+    app.kubernetes.io/name: <Namespace-Name>
+    app.kubernetes.io/part-of: <Namespace-Name>
     app.kubernetes.io/component: backend
 spec:
   to:
     kind: Service
-    name: app00046878-openshift-tcpdump
+    name: <Namespace-Name>
     weight: 100
   port:
     targetPort: 8080

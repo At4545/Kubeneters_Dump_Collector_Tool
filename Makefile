@@ -1,6 +1,6 @@
 BIN_DIR := bin
-BACKEND_IMAGE := openshift-tcpdump
-CAPTURE_IMAGE := nexus.fyiblue.com:8082/paas-engineering/app00046878-openshift-tcpdump-capture:latest
+BACKEND_IMAGE := <Backend-Image>
+CAPTURE_IMAGE := <CaptureTool-Image>
 TAG := latest
 
 .PHONY: build run test vet clean image-build-backend image-build-capture image-build render

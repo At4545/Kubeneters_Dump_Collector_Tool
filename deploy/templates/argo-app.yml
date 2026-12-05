@@ -4,11 +4,11 @@
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
-  name: #@ "app00046878-openshift-tcpdump-" + data.values.cluster_name
+  name: #@ "<Namespace-Name>-" + data.values.cluster_name
   namespace: openshift-gitops
   labels:
-    app.kubernetes.io/name: app00046878-openshift-tcpdump
-    app.kubernetes.io/part-of: app00046878-openshift-tcpdump
+    app.kubernetes.io/name: <Namespace-Name>
+    app.kubernetes.io/part-of: <Namespace-Name>
 spec:
   project: default
   source:

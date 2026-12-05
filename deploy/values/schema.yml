@@ -11,7 +11,7 @@ backend:
   #! Number of backend replicas
   replicas: 1
   #! ServiceAccount name for the backend
-  service_account: "openshift-tcpdump"
+  service_account: "tcpdump-sa"
   #! Backend container port
   port: 8080
 

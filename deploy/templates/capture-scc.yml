@@ -5,8 +5,8 @@ kind: ClusterRole
 metadata:
   name: #@ "tcpdump-capture-scc-" + data.values.namespace
   labels:
-    app.kubernetes.io/name: app00046878-openshift-tcpdump
-    app.kubernetes.io/part-of: app00046878-openshift-tcpdump
+    app.kubernetes.io/name: <Namespace-Name>
+    app.kubernetes.io/part-of: <Namespace-Name>
     app.kubernetes.io/component: capture
 rules:
   - apiGroups: ["security.openshift.io"]
@@ -19,8 +19,8 @@ kind: ClusterRoleBinding
 metadata:
   name: #@ "tcpdump-capture-scc-binding-" + data.values.namespace
   labels:
-    app.kubernetes.io/name: app00046878-openshift-tcpdump
-    app.kubernetes.io/part-of: app00046878-openshift-tcpdump
+    app.kubernetes.io/name: <Namespace-Name>
+    app.kubernetes.io/part-of: <Namespace-Name>
     app.kubernetes.io/component: capture
 roleRef:
   apiGroup: rbac.authorization.k8s.io

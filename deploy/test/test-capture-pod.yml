@@ -30,7 +30,7 @@
 #   name: test-capture
 #   namespace: #@ data.values.namespace
 #   labels:
-#     app: app00046878-openshift-tcpdump
+#     app: <Namespace-Name>
 #     component: test-capture
 # spec:
 #   serviceAccountName: #@ data.values.capture.service_account

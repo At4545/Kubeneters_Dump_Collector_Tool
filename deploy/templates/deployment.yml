@@ -3,23 +3,23 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: app00046878-openshift-tcpdump
+  name: <Namespace-Name>
   namespace: #@ data.values.namespace
   labels:
-    app.kubernetes.io/name: app00046878-openshift-tcpdump
-    app.kubernetes.io/part-of: app00046878-openshift-tcpdump
+    app.kubernetes.io/name: <Namespace-Name>
+    app.kubernetes.io/part-of: <Namespace-Name>
     app.kubernetes.io/component: backend
 spec:
   replicas: #@ data.values.backend.replicas
   selector:
     matchLabels:
-      app.kubernetes.io/name: app00046878-openshift-tcpdump
+      app.kubernetes.io/name: <Namespace-Name>
       app.kubernetes.io/component: backend
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: app00046878-openshift-tcpdump
-        app.kubernetes.io/part-of: app00046878-openshift-tcpdump
+        app.kubernetes.io/name: <Namespace-Name>
+        app.kubernetes.io/part-of: <Namespace-Name>
         app.kubernetes.io/component: backend
     spec:
       serviceAccountName: #@ data.values.backend.service_account
@@ -61,7 +61,7 @@ spec:
               memory: 256Mi
           volumeMounts:
             - name: captures-volume
-              mountPath: /data/captures
+              mountPath: /data
             - name: clusters-config
               mountPath: /etc/config/clusters
               readOnly: true

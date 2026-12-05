@@ -7,7 +7,7 @@ metadata:
   name: openshift-tcpdump-clusters
   namespace: #@ data.values.namespace
   labels:
-    app.kubernetes.io/name: app00046878-openshift-tcpdump
+    app.kubernetes.io/name: <Namespace-Name>
 data:
   clusters.json: #@ json.encode(data.values.clusters.list)
 
