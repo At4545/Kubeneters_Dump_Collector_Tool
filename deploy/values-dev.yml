@@ -1,7 +1,7 @@
 #@data/values
 ---
-namespace: app00046878-openshift-platform
-cluster_name: arod01
+namespace: <NameSpace-Name>
+cluster_name: <Cluster-Name>
 
 backend:
   image: <Backend Image Link>
